@@ -72,7 +72,7 @@ fn commit_config(
     next: AppConfig,
 ) -> Result<AppConfig, String> {
     storage::save_config(&next)?;
-    *guard = next.clone();
+    **guard = next.clone();
     Ok(next)
 }
 
@@ -223,12 +223,12 @@ fn build_qemu_launch_bat(qemu_command: &str) -> String {
 }
 
 #[tauri::command]
-pub fn get_app_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
+fn get_app_config(state: State<'_, AppState>) -> Result<AppConfig, String> {
     Ok(lock_config(state.inner()).clone())
 }
 
 #[tauri::command]
-pub fn save_runtime_settings(
+fn save_runtime_settings(
     state: State<'_, AppState>,
     settings: RuntimeSettings,
 ) -> Result<AppConfig, String> {
@@ -239,24 +239,24 @@ pub fn save_runtime_settings(
 }
 
 #[tauri::command]
-pub fn detect_environment(state: State<'_, AppState>) -> EnvironmentStatus {
+fn detect_environment(state: State<'_, AppState>) -> EnvironmentStatus {
     let settings = lock_config(state.inner()).settings.clone();
     detector::detect_environment(&settings)
 }
 
 #[tauri::command]
-pub fn get_host_telemetry(state: State<'_, AppState>) -> HostTelemetry {
+fn get_host_telemetry(state: State<'_, AppState>) -> HostTelemetry {
     let running_instances = state.processes.running_count();
     state.telemetry.collect(running_instances)
 }
 
 #[tauri::command]
-pub fn list_device_profiles() -> Vec<DeviceProfileTemplate> {
+fn list_device_profiles() -> Vec<DeviceProfileTemplate> {
     crate::stealth::profiles::list_templates()
 }
 
 #[tauri::command]
-pub fn create_instance(
+fn create_instance(
     state: State<'_, AppState>,
     request: CreateInstanceRequest,
 ) -> Result<AppConfig, String> {
@@ -303,7 +303,7 @@ pub fn create_instance(
 }
 
 #[tauri::command]
-pub fn update_instance(
+fn update_instance(
     state: State<'_, AppState>,
     instance: AndroidInstance,
 ) -> Result<AppConfig, String> {
@@ -356,7 +356,7 @@ pub fn update_instance(
 }
 
 #[tauri::command]
-pub fn delete_instance(
+fn delete_instance(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<AppConfig, String> {
@@ -385,7 +385,7 @@ pub fn delete_instance(
 }
 
 #[tauri::command]
-pub fn set_active_instance(
+fn set_active_instance(
     state: State<'_, AppState>,
     instance_id: Option<String>,
 ) -> Result<AppConfig, String> {
@@ -411,7 +411,7 @@ pub fn set_active_instance(
 }
 
 #[tauri::command]
-pub fn randomize_instance_stealth(
+fn randomize_instance_stealth(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<AppConfig, String> {
@@ -423,7 +423,7 @@ pub fn randomize_instance_stealth(
 }
 
 #[tauri::command]
-pub fn start_instance(
+fn start_instance(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<ActionResult, String> {
@@ -507,7 +507,7 @@ pub fn start_instance(
 }
 
 #[tauri::command]
-pub fn stop_instance(
+fn stop_instance(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<ActionResult, String> {
@@ -540,7 +540,7 @@ pub fn stop_instance(
 }
 
 #[tauri::command]
-pub fn launch_scrcpy(
+fn launch_scrcpy(
     state: State<'_, AppState>,
     instance_id: String,
     package_name: Option<String>,
@@ -583,7 +583,7 @@ pub fn launch_scrcpy(
 }
 
 #[tauri::command]
-pub fn list_installed_apps(
+fn list_installed_apps(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<Vec<AndroidAppInfo>, String> {
@@ -598,7 +598,7 @@ pub fn list_installed_apps(
 }
 
 #[tauri::command]
-pub fn install_apk(
+fn install_apk(
     state: State<'_, AppState>,
     instance_id: String,
     apk_path: String,
@@ -624,7 +624,7 @@ pub fn install_apk(
 }
 
 #[tauri::command]
-pub fn uninstall_app(
+fn uninstall_app(
     state: State<'_, AppState>,
     instance_id: String,
     package_name: String,
@@ -650,7 +650,7 @@ pub fn uninstall_app(
 }
 
 #[tauri::command]
-pub fn run_stealth_audit(
+fn run_stealth_audit(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<StealthAuditReport, String> {
@@ -680,7 +680,7 @@ pub fn run_stealth_audit(
 }
 
 #[tauri::command]
-pub fn apply_stealth_script(
+fn apply_stealth_script(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<ActionResult, String> {
@@ -707,7 +707,7 @@ pub fn apply_stealth_script(
 }
 
 #[tauri::command]
-pub fn export_stealth_bundle(
+fn export_stealth_bundle(
     state: State<'_, AppState>,
     instance_id: String,
     target_dir: String,
@@ -787,7 +787,7 @@ pub fn export_stealth_bundle(
 }
 
 #[tauri::command]
-pub fn get_instance_logs(state: State<'_, AppState>, instance_id: String) -> Vec<String> {
+fn get_instance_logs(state: State<'_, AppState>, instance_id: String) -> Vec<String> {
     state.processes.get_logs(&instance_id)
 }
 
