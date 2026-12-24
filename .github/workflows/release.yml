@@ -1,0 +1,100 @@
+name: Build & Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Frontend & Rust Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build & typecheck frontend
+        run: pnpm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  release-windows:
+    name: Build & Publish Windows Release
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build Tauri app & publish GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.1.0' }}
+          releaseName: "AetherDroid ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.1.0' }}"
+          releaseBody: |
+            ## AetherDroid Windows 安装包
+
+            基于 **Rust + Tauri 2** 构建的 Windows 安卓流畅运行与虚拟环境隐匿控制台。
+
+            ### 核心特性
+            - **硬件加速引擎**：基于 QEMU + Windows WHPX 硬件加速，结合开源 Android-x86 / BlissOS 镜像与 `scrcpy` 低延迟投屏。
+            - **环境隐匿与指纹实验室（Stealth Lab）**：支持 5 款主流旗舰机型 SMBIOS / `build.prop` 指纹模板、Luhn 合法 IMEI / MAC / 序列号随机化、Hypervisor CPUID 隐藏、实时环境体检评分（S-D）以及一键导出 Magisk `resetprop` 隐匿模块包。
+            - **现代化暗黑桌面 UI**：参考 shadcn/ui + Windows 11 Fluent Dark Studio 规范设计。
+
+            > 说明：本工具专注于常规虚拟化特征隐匿与兼容性适配，无法承诺绕过依赖真机 TEE 芯片的硬件级 Strong Integrity 校验。
+          releaseDraft: false
+          prerelease: false
