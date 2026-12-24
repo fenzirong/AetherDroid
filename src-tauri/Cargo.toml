@@ -1,0 +1,27 @@
+[package]
+name = "aether-droid"
+version = "0.1.0"
+description = "基于 Rust 的 Windows 安卓流畅运行与虚拟环境隐匿控制台"
+authors = ["AetherDroid Contributors"]
+edition = "2021"
+
+[lib]
+name = "aether_droid_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+sysinfo = "0.33"
+thiserror = "2"
