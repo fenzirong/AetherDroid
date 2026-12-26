@@ -290,7 +290,7 @@ pub fn create_qcow2_disk(
 
     if !(MIN_DISK_SIZE_GB..=MAX_DISK_SIZE_GB).contains(&size_gb) {
         return Err(format!(
-            "虚拟磁盘容量 {} GB 不在允许范围内（{}–{} GB）。请调整容量后重试。",
+            "虚拟磁盘容量 {} GB 不允许：不在有效范围（{}–{} GB）内。请调整容量后重试。",
             size_gb, MIN_DISK_SIZE_GB, MAX_DISK_SIZE_GB
         ));
     }
