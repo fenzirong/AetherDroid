@@ -11,15 +11,16 @@ use tauri::State;
 
 use crate::engine::adb;
 use crate::engine::detector::{
-    self, resolve_binary, ADB_COMMON_PATHS, ADB_EXE, QEMU_COMMON_PATHS, QEMU_EXE,
-    SCRCPY_COMMON_PATHS, SCRCPY_EXE,
+    self, resolve_binary, ADB_COMMON_PATHS, ADB_EXE, QEMU_COMMON_PATHS, QEMU_EXE, SCRCPY_COMMON_PATHS,
+    SCRCPY_EXE,
 };
+use crate::engine::installer;
 use crate::engine::qemu::ProcessManager;
 use crate::engine::telemetry::TelemetryCollector;
 use crate::models::{
     ActionResult, AndroidAppInfo, AndroidInstance, AppConfig, CreateInstanceRequest,
     DeviceProfileTemplate, EngineBackend, EnvironmentStatus, HostTelemetry, InstanceStatus,
-    RuntimeSettings, StealthAuditReport,
+    RuntimeSettings, ScrcpyLaunchRequest, StealthAuditReport,
 };
 
 /// 全局应用状态：持久化配置、QEMU 进程表与宿主机遥测采集器。
@@ -195,6 +196,10 @@ fn build_module_prop(instance: &AndroidInstance) -> String {
 
 fn build_service_script(instance: &AndroidInstance) -> String {
     let raw = crate::stealth::audit::generate_resetprop_script(&instance.stealth);
+    normalize_shell_script(raw)
+}
+
+fn normalize_shell_script(raw: String) -> String {
     let mut normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     if !normalized.starts_with("#!") {
         normalized = format!("#!/system/bin/sh\n{}", normalized);
@@ -203,6 +208,59 @@ fn build_service_script(instance: &AndroidInstance) -> String {
         normalized.push('\n');
     }
     normalized
+}
+
+/// post-fs-data.sh 在 /data 挂载后、Zygote 启动前运行，只做属性伪装；
+/// 统一换行并补 shebang，避免 Windows 侧导出的 CRLF 导致 Magisk 执行异常。
+fn build_post_fs_data_script(instance: &AndroidInstance) -> String {
+    normalize_shell_script(crate::stealth::audit::generate_post_fs_data_script(
+        &instance.stealth,
+    ))
+}
+
+/// system.prop 由 Magisk 的 resetprop 在属性加载阶段读取；去掉 BOM/回车并保证末尾换行。
+fn build_system_prop(instance: &AndroidInstance) -> String {
+    let mut normalized = crate::stealth::audit::generate_system_prop(&instance.stealth)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if normalized.starts_with('\u{feff}') {
+        normalized = normalized.trim_start_matches('\u{feff}').to_string();
+    }
+    if !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    normalized
+}
+
+/// 导出模块的安装说明：覆盖 Magisk/Zygisk 启用、Shamiko 隐藏 root、
+/// PlayIntegrityFix 修复完整性判定三条主线，并标注各文件应由哪个阶段加载。
+fn build_bundle_readme(instance: &AndroidInstance) -> String {
+    format!(
+        "AetherDroid 隐匿模块安装说明 (v0.2.0)\r\n\
+         适用实例：{}（ID: {}）\r\n\
+         \r\n\
+         一、先决条件：设备需已安装并激活 Magisk（推荐 v27+，启用 Zygisk）。\r\n\
+         二、将本目录整体压缩为 aether-stealth-module.zip（压缩包内顶层应直接是 module.prop），\r\n\
+             然后通过 Magisk App 的“模块 → 从本地安装”刷入，或写入 /data/adb/modules/。\r\n\
+         三、模块文件分工：\r\n\
+           - module.prop     ：模块身份与版本信息，供 Magisk 识别。\r\n\
+           - service.sh      ：开机 late_start 阶段执行 resetprop 脚本，修正机型指纹与调试属性。\r\n\
+           - post-fs-data.sh ：在 /data 挂载后、Zygote 启动前尽快设置未挂载阶段的属性。\r\n\
+           - system.prop     ：随模块在属性加载阶段由 resetprop 读取的键值对集合。\r\n\
+           - qemu-launch.bat ：Windows 侧 QEMU/WHPX 启动脚本，不属于设备端模块内容，保留供宿主机使用。\r\n\
+         四、Shamiko 工作流：在 Magisk 中安装 Shamiko 模块（LSPosed 官方渠道），保持“遵守排除列表”\r\n\
+             处于关闭状态（即白名单模式），在 Magisk 的“配置排除列表”中仅勾选需要隐藏 root 的检测类应用；\r\n\
+             重启后 Shamiko 会按排除列表卸载 Zygote 与 Su 相关挂载，从而降低被检测应用发现 root/注入的风险。\r\n\
+         五、PlayIntegrityFix 工作流：安装 PlayIntegrityFix（或 PlayIntegrityFork 等维护分支）模块，\r\n\
+             重启后打开 Google Play 服务/商店确认设备完整性（Play Integrity）不再返回 MEETS_BASIC_INTEGRITY 失败；\r\n\
+             若目标应用属于 Google Play 签名校验，请保证设备已登录有效账号且系统时间正确，并避免同时安装会改写\r\n\
+             GSF/Build 指纹的冲突模块。PlayIntegrityFix 仅修复完整性框架，不替代 Shamiko 的 root 隐藏。\r\n\
+         六、刷入任一新模块后需完整重启设备，再用 AetherDroid 的“隐匿体检”或 adb shell getprop 复核：\r\n\
+             ro.product.model、ro.build.fingerprint、ro.build.tags、ro.debuggable、ro.kernel.qemu 等项。\r\n\
+         七、若检测仍不通过，请逐项关闭最近新增的 Magisk 模块做二分排查，并优先确认 Zygisk 与 Shamiko 版本匹配。\r\n",
+        sanitize_single_line(&instance.name, "Android"),
+        sanitize_single_line(&instance.id, "unknown"),
+    )
 }
 
 fn build_qemu_launch_bat(qemu_command: &str) -> String {
@@ -745,6 +803,9 @@ fn export_stealth_bundle(
     let module_prop = build_module_prop(&instance);
     let service_script = build_service_script(&instance);
     let launch_bat = build_qemu_launch_bat(&qemu_command);
+    let post_fs_data = build_post_fs_data_script(&instance);
+    let system_prop = build_system_prop(&instance);
+    let readme = build_bundle_readme(&instance);
 
     let module_prop_path = module_dir.join("module.prop");
     fs::write(&module_prop_path, module_prop.as_bytes()).map_err(|error| {
@@ -773,15 +834,142 @@ fn export_stealth_bundle(
         )
     })?;
 
+    let post_fs_data_path = module_dir.join("post-fs-data.sh");
+    fs::write(&post_fs_data_path, post_fs_data.as_bytes()).map_err(|error| {
+        format!(
+            "写入 post-fs-data.sh 失败（{}）：{}",
+            post_fs_data_path.display(),
+            error
+        )
+    })?;
+
+    let system_prop_path = module_dir.join("system.prop");
+    fs::write(&system_prop_path, system_prop.as_bytes()).map_err(|error| {
+        format!(
+            "写入 system.prop 失败（{}）：{}",
+            system_prop_path.display(),
+            error
+        )
+    })?;
+
+    let readme_path = module_dir.join("README-INSTALL.txt");
+    fs::write(&readme_path, readme.as_bytes()).map_err(|error| {
+        format!(
+            "写入 README-INSTALL.txt 失败（{}）：{}",
+            readme_path.display(),
+            error
+        )
+    })?;
+
     Ok(ActionResult {
         ok: true,
         message: format!("隐匿模块已导出到 {}", module_dir.display()),
         details: Some(format!(
-            "{}\n{}\n{}\n目录：{}",
+            "{}\n{}\n{}\n{}\n{}\n{}\n目录：{}",
             module_prop_path.display(),
             service_script_path.display(),
             launch_bat_path.display(),
+            post_fs_data_path.display(),
+            system_prop_path.display(),
+            readme_path.display(),
             module_dir.display()
+        )),
+    })
+}
+
+#[tauri::command]
+fn install_runtime_tool(tool_id: String) -> Result<ActionResult, String> {
+    installer::install_runtime_tool(&tool_id)
+}
+
+#[tauri::command]
+fn create_qcow2_disk(
+    state: State<'_, AppState>,
+    disk_path: String,
+    size_gb: u32,
+) -> Result<ActionResult, String> {
+    let settings = lock_config(state.inner()).settings.clone();
+    let qemu_hint = resolve_qemu_path(&settings)
+        .or_else(|| {
+            let configured = settings.qemu_path.trim();
+            (!configured.is_empty()).then(|| configured.to_string())
+        })
+        .unwrap_or_else(|| QEMU_EXE.to_string());
+    installer::create_qcow2_disk(&qemu_hint, &disk_path, size_gb)
+}
+
+#[tauri::command]
+fn simulate_realistic_battery(
+    state: State<'_, AppState>,
+    instance_id: String,
+    level: u32,
+    charging: bool,
+    temp_tenths: u32,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let adb_bin = require_adb_path(&settings)?;
+    adb::simulate_realistic_battery(&adb_bin, instance.adb_port, level, charging, temp_tenths)
+        .map(|output| ActionResult {
+            ok: true,
+            message: format!("已为实例“{}”模拟拟真电池状态", instance.name),
+            details: Some(output),
+        })
+        .map_err(|error| format!("实例“{}”：{}", instance.name, error))
+}
+
+#[tauri::command]
+fn launch_scrcpy_advanced(
+    state: State<'_, AppState>,
+    req: ScrcpyLaunchRequest,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &req.instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let scrcpy_bin = require_scrcpy_path(&settings)?;
+    let adb_bin = require_adb_path(&settings)?;
+    adb::connect_adb(&adb_bin, instance.adb_port)?;
+
+    let package = req
+        .package_name
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let title = format!("AetherDroid - {}", instance.name);
+    let max_fps = req.max_fps.unwrap_or(settings.scrcpy_max_fps);
+    let bit_rate = req
+        .bit_rate
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(settings.scrcpy_bit_rate.as_str());
+
+    let message = adb::launch_scrcpy_advanced(
+        &scrcpy_bin,
+        Some(adb_bin.as_str()),
+        instance.adb_port,
+        &title,
+        max_fps,
+        bit_rate,
+        package.as_deref(),
+        req.always_on_top,
+        req.borderless,
+        req.stay_awake,
+    )?;
+    state
+        .processes
+        .append_log(&instance.id, format!("[aetherdroid] {}", message));
+
+    Ok(ActionResult {
+        ok: true,
+        message,
+        details: Some(format!(
+            "设备：127.0.0.1:{}｜置顶={}｜无边框={}｜常亮={}",
+            instance.adb_port, req.always_on_top, req.borderless, req.stay_awake
         )),
     })
 }
@@ -817,6 +1005,10 @@ pub fn run() {
             run_stealth_audit,
             apply_stealth_script,
             export_stealth_bundle,
+            install_runtime_tool,
+            create_qcow2_disk,
+            simulate_realistic_battery,
+            launch_scrcpy_advanced,
             get_instance_logs
         ])
         .run(tauri::generate_context!())

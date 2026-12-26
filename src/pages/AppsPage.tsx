@@ -1,23 +1,29 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
+  Coffee,
+  ExternalLink,
+  Frame,
   Loader2,
   MonitorPlay,
   PackageOpen,
+  Pin,
   PowerOff,
   RefreshCw,
   Search,
   Smartphone,
+  Store,
   Trash2,
   Upload,
 } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 import type {
   AndroidAppInfo,
   AndroidInstance,
   InstanceStatus,
 } from "../types/aether";
 import { cn, formatMemory } from "../lib/utils";
-import { api, pickFile } from "../lib/api";
+import { api, openExternalUrl, pickFile } from "../lib/api";
 import {
   Badge,
   Button,
@@ -55,6 +61,63 @@ const STATUS_META: Record<
   },
 };
 
+/** 「流畅投屏选项」工具栏的三个高级 scrcpy 开关。 */
+type StreamOptionKey = "alwaysOnTop" | "borderless" | "stayAwake";
+type StreamOptions = Record<StreamOptionKey, boolean>;
+
+const DEFAULT_STREAM_OPTIONS: StreamOptions = {
+  alwaysOnTop: false,
+  borderless: false,
+  stayAwake: true,
+};
+
+const STREAM_OPTIONS: ReadonlyArray<{
+  key: StreamOptionKey;
+  label: string;
+  flag: string;
+  hint: string;
+  icon: LucideIcon;
+}> = [
+  {
+    key: "alwaysOnTop",
+    label: "窗口置顶",
+    flag: "alwaysOnTop",
+    hint: "投屏窗口始终悬浮在最前（--always-on-top）",
+    icon: Pin,
+  },
+  {
+    key: "borderless",
+    label: "无边框模式",
+    flag: "borderless",
+    hint: "隐藏系统标题栏与窗口边框（--window-borderless）",
+    icon: Frame,
+  },
+  {
+    key: "stayAwake",
+    label: "保持唤醒",
+    flag: "stayAwake",
+    hint: "投屏期间保持设备屏幕常亮（--stay-awake）",
+    icon: Coffee,
+  },
+];
+
+const OPEN_SOURCE_STORES: ReadonlyArray<{
+  name: string;
+  url: string;
+  tagline: string;
+}> = [
+  {
+    name: "F-Droid",
+    url: "https://f-droid.org/",
+    tagline: "只收录自由开源 Android 应用的社区商店",
+  },
+  {
+    name: "Aurora Store",
+    url: "https://auroraoss.com/",
+    tagline: "开源的 Google Play 客户端，支持匿名下载应用",
+  },
+];
+
 function errorText(err: unknown): string {
   if (typeof err === "string") return err;
   if (err instanceof Error) return err.message;
@@ -86,6 +149,8 @@ export function AppsPage(props: {
   const [busy, setBusy] = useState<string | null>(null);
   const [pendingUninstall, setPendingUninstall] =
     useState<AndroidAppInfo | null>(null);
+  const [streamOptions, setStreamOptions] =
+    useState<StreamOptions>(DEFAULT_STREAM_OPTIONS);
 
   const runningId =
     instance && instance.status === "running" ? instance.id : null;
@@ -188,7 +253,15 @@ export function AppsPage(props: {
     if (!current || current.status !== "running" || isBusy) return;
     setBusy(`launch:${app.packageName}`);
     try {
-      const res = await api.launchScrcpy(current.id, app.packageName);
+      const res = await api.launchScrcpyAdvanced({
+        instanceId: current.id,
+        packageName: app.packageName,
+        alwaysOnTop: streamOptions.alwaysOnTop,
+        borderless: streamOptions.borderless,
+        stayAwake: streamOptions.stayAwake,
+        maxFps: null,
+        bitRate: null,
+      });
       if (res && res.ok === false) {
         onNotify("error", res.message || `启动 ${app.label} 失败`);
       } else {
@@ -201,6 +274,18 @@ export function AppsPage(props: {
       onNotify("error", errorText(err));
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleToggleStreamOption = (key: StreamOptionKey, next: boolean) => {
+    setStreamOptions((previous) => ({ ...previous, [key]: next }));
+  };
+
+  const handleOpenStore = async (store: (typeof OPEN_SOURCE_STORES)[number]) => {
+    try {
+      await openExternalUrl(store.url);
+    } catch (err: unknown) {
+      onNotify("error", errorText(err));
     }
   };
 
@@ -341,6 +426,67 @@ export function AppsPage(props: {
           </div>
         </CardContent>
       </Card>
+
+      <section
+        aria-label="流畅投屏选项"
+        className="flex flex-col gap-3 rounded-2xl border border-white/[0.07] bg-[#11151f]/80 px-4 py-3 shadow-[0_12px_36px_rgba(0,0,0,0.24)] backdrop-blur-xl lg:flex-row lg:items-center lg:justify-between"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-blue-400/20 bg-blue-500/10 text-blue-300">
+            <MonitorPlay className="h-4 w-4" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium leading-5 text-slate-100">
+              流畅投屏选项
+            </p>
+            <p className="truncate text-[11px] leading-4 text-slate-500">
+              点击任意应用的「流畅启动」时生效；帧率与码率沿用「设置」中的全局 scrcpy 参数
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
+          {STREAM_OPTIONS.map((option) => {
+            const Icon = option.icon;
+            const checked = streamOptions[option.key];
+            return (
+              <div
+                key={option.key}
+                className={cn(
+                  "flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2 transition-colors sm:justify-start",
+                  checked
+                    ? "border-blue-400/25 bg-blue-500/[0.08]"
+                    : "border-white/[0.06] bg-white/[0.02]",
+                  !canOperate && "opacity-60",
+                )}
+                title={`${option.hint} · ScrcpyLaunchRequest.${option.flag}`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Icon
+                    className={cn(
+                      "h-3.5 w-3.5 shrink-0",
+                      checked ? "text-blue-300" : "text-slate-500",
+                    )}
+                  />
+                  <div className="min-w-0 leading-tight">
+                    <p className="whitespace-nowrap text-xs font-medium text-slate-200">
+                      {option.label}{" "}
+                      <span className="font-mono text-[10px] font-normal text-slate-500">
+                        ({option.flag})
+                      </span>
+                    </p>
+                  </div>
+                </div>
+                <Switch
+                  checked={checked}
+                  onChange={(next) => handleToggleStreamOption(option.key, next)}
+                  disabled={!canOperate}
+                  aria-label={option.label}
+                />
+              </div>
+            );
+          })}
+        </div>
+      </section>
 
       {!instance ? (
         <Card className="border-white/[0.07] bg-[#11151f]/80 shadow-[0_12px_36px_rgba(0,0,0,0.24)] backdrop-blur-xl">
@@ -591,6 +737,40 @@ export function AppsPage(props: {
           })}
         </div>
       )}
+
+      <section
+        aria-label="开源应用商店推荐"
+        className="flex flex-col gap-3 rounded-2xl border border-white/[0.07] bg-[#11151f]/70 px-4 py-3 shadow-[0_12px_36px_rgba(0,0,0,0.24)] backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-emerald-300">
+            <Store className="h-4 w-4" />
+          </span>
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium leading-5 text-slate-100">
+              开源应用商店推荐
+            </p>
+            <p className="truncate text-[11px] leading-4 text-slate-500">
+              更透明、可审计的开源 Android 应用获取渠道，可下载 APK 后通过上方「安装 APK」侧载到实例
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {OPEN_SOURCE_STORES.map((store) => (
+            <Button
+              key={store.name}
+              variant="outline"
+              size="sm"
+              onClick={() => void handleOpenStore(store)}
+              title={store.tagline}
+              className="h-8 rounded-lg border-white/[0.1] bg-white/[0.03] px-3 text-xs text-slate-200 hover:border-emerald-400/30 hover:bg-emerald-500/10 hover:text-emerald-200"
+            >
+              {store.name}
+              <ExternalLink className="h-3.5 w-3.5" />
+            </Button>
+          ))}
+        </div>
+      </section>
 
       <Modal
         open={pendingUninstall !== null}

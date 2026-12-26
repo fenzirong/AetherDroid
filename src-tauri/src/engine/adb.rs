@@ -656,3 +656,199 @@ pub fn launch_scrcpy(
 
     Ok(format!("scrcpy 已启动，设备 {}", serial))
 }
+
+/// 以拟真参数覆盖 Android 实例的电池状态，供模拟传感器/电池隐匿场景使用。
+///
+/// 电量限制在 5–100%，温度（单位 0.1°C）限制在 20.0–45.0°C；依次执行
+/// `set level`、`set temp`、`set ac`、`set usb` 与 `set status`。任意一步失败
+/// 都会返回带中文说明的错误。`charging == false` 时 status 为 3（放电）。
+pub fn simulate_realistic_battery(
+    adb_bin: &str,
+    port: u16,
+    level: u32,
+    charging: bool,
+    temp_tenths: u32,
+) -> Result<String, String> {
+    let adb = resolve_adb(adb_bin)?;
+    let serial = serial_for(port);
+    let clamped_level = level.clamp(5, 100);
+    let clamped_temp = temp_tenths.clamp(200, 450);
+    let ac = if charging { "1" } else { "0" };
+    let status = if charging { "2" } else { "3" };
+    let level_str = clamped_level.to_string();
+    let temp_str = clamped_temp.to_string();
+
+    let steps: Vec<(&str, Vec<&str>)> = vec![
+        ("level", vec!["shell", "dumpsys", "battery", "set", "level", level_str.as_str()]),
+        ("temp", vec!["shell", "dumpsys", "battery", "set", "temp", temp_str.as_str()]),
+        ("ac", vec!["shell", "dumpsys", "battery", "set", "ac", ac]),
+        ("usb", vec!["shell", "dumpsys", "battery", "set", "usb", "0"]),
+        ("status", vec!["shell", "dumpsys", "battery", "set", "status", status]),
+    ];
+
+    for (name, shell_args) in &steps {
+        let mut args: Vec<&str> = Vec::with_capacity(shell_args.len() + 3);
+        args.push("-s");
+        args.push(serial.as_str());
+        args.extend(shell_args.iter().copied());
+        let output = run_command(&adb, &args, ADB_DEFAULT_TIMEOUT)?;
+        if !output.success {
+            let text = output.combined();
+            return Err(format!(
+                "模拟电池状态失败（set {}）：{}",
+                name,
+                if text.is_empty() {
+                    format!("adb shell dumpsys battery set {} 执行失败", name)
+                } else {
+                    text
+                }
+            ));
+        }
+        let text = output.combined();
+        if !text.is_empty() && text.to_lowercase().contains("exception") {
+            return Err(format!("模拟电池状态失败（set {}）：{}", name, text));
+        }
+    }
+
+    Ok(format!(
+        "已为设备 {} 应用拟真电池状态：电量 {}%，温度 {:.1}°C，{}，AC={}，USB=0，status={}",
+        serial,
+        clamped_level,
+        clamped_temp as f32 / 10.0,
+        if charging { "充电中" } else { "放电中" },
+        ac,
+        status
+    ))
+}
+
+/// 进阶版 scrcpy 启动：可附加置顶/无边框/常亮参数，且按需先用 ADB monkey 拉起应用。
+///
+/// 与基础版一致，在 ADB 相关步骤失败时立即返回错误；scrcpy 本身以分离进程启动，
+/// 不等待其退出。当 `package_name` 非空时，无论 `adb_bin` 是否为 `Some` 都按同样
+/// 规则解析 adb；真正启动前先完成 monkey 调用，确保画面出现时目标应用已在前台。
+pub fn launch_scrcpy_advanced(
+    scrcpy_bin: &str,
+    adb_bin: Option<&str>,
+    port: u16,
+    window_title: &str,
+    max_fps: u32,
+    bit_rate: &str,
+    package_name: Option<&str>,
+    always_on_top: bool,
+    borderless: bool,
+    stay_awake: bool,
+) -> Result<String, String> {
+    let scrcpy = resolve_scrcpy(scrcpy_bin)?;
+    let serial = serial_for(port);
+
+    if let Some(package_name) = package_name.map(str::trim).filter(|name| !name.is_empty()) {
+        if package_name.chars().any(char::is_whitespace) {
+            return Err(format!("应用包名格式无效：{}", package_name));
+        }
+        let adb = match adb_bin.map(str::trim).filter(|path| !path.is_empty()) {
+            Some(path) => resolve_adb(path)?,
+            None => resolve_adb("adb").unwrap_or_else(|_| "adb".to_string()),
+        };
+        let output = run_command(
+            &adb,
+            &[
+                "-s",
+                serial.as_str(),
+                "shell",
+                "monkey",
+                "-p",
+                package_name,
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            ],
+            ADB_DEFAULT_TIMEOUT,
+        )?;
+        let text = output.combined();
+        let lower = text.to_lowercase();
+        if !output.success
+            || lower.contains("no activities found")
+            || lower.contains("monkey aborted")
+            || lower.contains("abort")
+        {
+            return Err(format!(
+                "启动应用 {} 失败：{}",
+                package_name,
+                if text.is_empty() {
+                    "monkey 未返回结果".to_string()
+                } else {
+                    text
+                }
+            ));
+        }
+    }
+
+    let fps = max_fps.max(1);
+    let bit_rate = if bit_rate.trim().is_empty() {
+        "16M"
+    } else {
+        bit_rate.trim()
+    };
+    let title = if window_title.trim().is_empty() {
+        "AetherDroid"
+    } else {
+        window_title.trim()
+    };
+
+    let mut command = Command::new(&scrcpy);
+    command
+        .arg("--serial")
+        .arg(&serial)
+        .arg("--max-fps")
+        .arg(fps.to_string())
+        .arg("--video-bit-rate")
+        .arg(bit_rate)
+        .arg("--window-title")
+        .arg(title)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if always_on_top {
+        command.arg("--always-on-top");
+    }
+    if borderless {
+        command.arg("--window-borderless");
+    }
+    if stay_awake {
+        command.arg("--stay-awake");
+    }
+
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
+    let mut extras: Vec<&str> = Vec::new();
+    if always_on_top {
+        extras.push("--always-on-top");
+    }
+    if borderless {
+        extras.push("--window-borderless");
+    }
+    if stay_awake {
+        extras.push("--stay-awake");
+    }
+
+    command.spawn().map_err(|error| {
+        format!(
+            "启动 scrcpy 失败（{}）：{}。请确认 scrcpy 版本与 ADB 连接正常。",
+            scrcpy, error
+        )
+    })?;
+
+    Ok(format!(
+        "scrcpy 已启动，设备 {}，max-fps={}，bit-rate={}，附加参数：{}",
+        serial,
+        fps,
+        bit_rate,
+        if extras.is_empty() {
+            "无".to_string()
+        } else {
+            extras.join(" ")
+        }
+    ))
+}

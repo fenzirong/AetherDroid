@@ -98,26 +98,16 @@ fn shell_quote(value: &str) -> String {
 /// * 无条件写入设备身份（manufacturer / brand / model / device / board /
 ///   fingerprint / serialno）、构建状态（release-keys / user / 0 / 1）与反模拟器
 ///   属性（ro.kernel.qemu=0、ro.boot.qemu=0、ro.hardware=qcom）；
+/// * 深度伪装 Bootloader 与分区属性：verifiedbootstate=green、flash.locked=1、
+///   vbmeta.device_state=locked、warranty_bit=0，并把 system / vendor / odm 的
+///   构建指纹与 vendor 的 model / manufacturer 统一为设备模板值；
+/// * 当 `stealth.disable_adb_debug_props` 为 true 时，追加
+///   persist.sys.usb.config=none 与 init.svc.adbd=stopped，并在注释中说明
+///   关闭 ADB 调试通道的注意事项；
 /// * 当 `stealth.spoof_sensors_and_battery` 为 true 时，额外通过 `dumpsys battery`
 ///   固定电量 78%、不接 AC/USB 电源、温度 31.5℃。
 pub fn generate_resetprop_script(stealth: &StealthConfig) -> String {
-    // profile_id 只用于注释，过滤掉非安全字符，避免污染脚本结构。
-    let profile_label: String = stealth
-        .profile_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let profile_label = if profile_label.is_empty() {
-        "custom".to_string()
-    } else {
-        profile_label
-    };
+    let profile_label = sanitized_profile_label(stealth);
 
     let mut lines: Vec<String> = Vec::new();
 
@@ -212,9 +202,49 @@ pub fn generate_resetprop_script(stealth: &StealthConfig) -> String {
     lines.push(format!("resetprop ro.hardware {EXPECTED_HARDWARE}"));
     lines.push(String::new());
 
-    // ---- 4. 传感器与电池（可选） --------------------------------------------
+    // ---- 4. 深度 Bootloader / 分区属性 --------------------------------------
+    lines.push("# ---- 4. Bootloader / 分区指纹：已验证启动、锁定引导、无保修篡改位 ----".to_string());
+    lines.push("resetprop ro.boot.verifiedbootstate green".to_string());
+    lines.push("resetprop ro.boot.flash.locked 1".to_string());
+    lines.push("resetprop ro.boot.vbmeta.device_state locked".to_string());
+    lines.push("resetprop ro.boot.warranty_bit 0".to_string());
+    lines.push(format!(
+        "resetprop ro.system.build.fingerprint {}",
+        shell_quote(stealth.fingerprint.trim())
+    ));
+    lines.push(format!(
+        "resetprop ro.vendor.build.fingerprint {}",
+        shell_quote(stealth.fingerprint.trim())
+    ));
+    lines.push(format!(
+        "resetprop ro.odm.build.fingerprint {}",
+        shell_quote(stealth.fingerprint.trim())
+    ));
+    lines.push(format!(
+        "resetprop ro.product.vendor.model {}",
+        shell_quote(stealth.model.trim())
+    ));
+    lines.push(format!(
+        "resetprop ro.product.vendor.manufacturer {}",
+        shell_quote(stealth.manufacturer.trim())
+    ));
+    lines.push(String::new());
+
+    // ---- 5. ADB 调试通道收敛（可选） ----------------------------------------
+    if stealth.disable_adb_debug_props {
+        lines.push("# ---- 5. ADB 调试通道收敛：USB 配置置为 none，并将 adbd 状态标为 stopped ----".to_string());
+        lines.push("# 安全提示：仅在确认不需要 ADB / scrcpy 在线调试的实例上启用；".to_string());
+        lines.push("# persist.sys.usb.config=none 会让后续启动不再启用 USB 调试，需要调试时请重新开启 USB 调试。".to_string());
+        lines.push("# 注：init.svc.adbd 是由 init 维护的状态属性，resetprop 只改写其读数、不会终止 adbd 进程，".to_string());
+        lines.push("#     部分系统版本可能拒绝改写或在启动完成后将其复位。".to_string());
+        lines.push("resetprop persist.sys.usb.config none".to_string());
+        lines.push("resetprop init.svc.adbd stopped".to_string());
+        lines.push(String::new());
+    }
+
+    // ---- 6. 传感器与电池（可选） --------------------------------------------
     if stealth.spoof_sensors_and_battery {
-        lines.push("# ---- 4. 传感器与电池：固定电量 78%、温度 31.5℃，且不接 AC / USB 电源 ----".to_string());
+        lines.push("# ---- 6. 传感器与电池：固定电量 78%、温度 31.5℃，且不接 AC / USB 电源 ----".to_string());
         lines.push("dumpsys battery set level 78".to_string());
         lines.push("dumpsys battery set ac 0".to_string());
         lines.push("dumpsys battery set usb 0".to_string());
@@ -226,6 +256,137 @@ pub fn generate_resetprop_script(stealth: &StealthConfig) -> String {
     lines.push("exit 0".to_string());
 
     lines.join("\n") + "\n"
+}
+
+/// 将 `profile_id` 归一化为只含安全字符的注释标签（仅用于脚本文档头）。
+fn sanitized_profile_label(stealth: &StealthConfig) -> String {
+    let label: String = stealth
+        .profile_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if label.is_empty() {
+        "custom".to_string()
+    } else {
+        label
+    }
+}
+
+/// 生成 Magisk `post-fs-data.sh` 早期启动脚本。
+///
+/// post-fs-data 阶段在 Zygote 与 Android 系统服务启动之前运行，因此脚本不做
+/// 开机完成轮询，而是直接写入引导状态、反模拟器标记与核心设备身份属性，
+/// 让系统服务在初始化时即读到一致的伪装值：
+/// * `ro.boot.verifiedbootstate=green`、`ro.boot.flash.locked=1`、
+///   `ro.boot.vbmeta.device_state=locked`；
+/// * `ro.kernel.qemu=0`、`ro.boot.qemu=0`；
+/// * `ro.product.model`（来自 `stealth.model`）与 `ro.build.fingerprint`
+///   （来自 `stealth.fingerprint`）。
+pub fn generate_post_fs_data_script(stealth: &crate::models::StealthConfig) -> String {
+    let profile_label = sanitized_profile_label(stealth);
+    let mut lines: Vec<String> = Vec::new();
+
+    lines.push("#!/system/bin/sh".to_string());
+    lines.push("# ============================================================================".to_string());
+    lines.push("# AetherDroid · Magisk post-fs-data 早期启动隐匿脚本".to_string());
+    lines.push(format!("# 机型模板：{profile_label}"));
+    lines.push("#".to_string());
+    lines.push("# 用法：".to_string());
+    lines.push("#   1. 作为 Magisk / KernelSU / APatch 模块的 post-fs-data.sh 使用：".to_string());
+    lines.push("#      /data/adb/modules/<模块目录>/post-fs-data.sh，并 chmod 755 post-fs-data.sh；".to_string());
+    lines.push("#   2. 该脚本在 post-fs-data 阶段运行，早于 Zygote 与 Android 系统服务启动。".to_string());
+    lines.push("#".to_string());
+    lines.push("# 说明：".to_string());
+    lines.push("#   - 在系统服务启动前直接写入早期启动属性，不做开机完成轮询；".to_string());
+    lines.push("#   - 仅通过 resetprop 重写系统属性，不修改 /system 分区；".to_string());
+    lines.push("#   - 单项属性写入失败不会中断后续指令，脚本末尾统一 exit 0。".to_string());
+    lines.push("# ============================================================================".to_string());
+    lines.push(String::new());
+
+    lines.push("# 定位 resetprop：优先 PATH，其次 Magisk / KernelSU / APatch 的默认目录。".to_string());
+    lines.push("if ! command -v resetprop >/dev/null 2>&1; then".to_string());
+    lines.push("  for resetprop_dir in /data/adb/magisk /data/adb/ksu/bin /data/adb/ap/bin; do".to_string());
+    lines.push("    if [ -x \"$resetprop_dir/resetprop\" ]; then".to_string());
+    lines.push("      PATH=\"$resetprop_dir:$PATH\"".to_string());
+    lines.push("      export PATH".to_string());
+    lines.push("      break".to_string());
+    lines.push("    fi".to_string());
+    lines.push("  done".to_string());
+    lines.push("fi".to_string());
+    lines.push("if ! command -v resetprop >/dev/null 2>&1; then".to_string());
+    lines.push("  echo \"[AetherDroid] resetprop not found; install and enable Magisk / KernelSU / APatch first.\" >&2".to_string());
+    lines.push("  exit 1".to_string());
+    lines.push("fi".to_string());
+    lines.push(String::new());
+
+    // ---- 1. 早期 Bootloader 状态 --------------------------------------------
+    lines.push("# ---- 1. Bootloader 状态：已验证启动（green）/ 引导已锁定 / 无保修篡改位 ----".to_string());
+    lines.push("resetprop ro.boot.verifiedbootstate green".to_string());
+    lines.push("resetprop ro.boot.flash.locked 1".to_string());
+    lines.push("resetprop ro.boot.vbmeta.device_state locked".to_string());
+    lines.push(String::new());
+
+    // ---- 2. 反模拟器标记 ----------------------------------------------------
+    lines.push("# ---- 2. 反模拟器：在 Android 服务启动前清除 QEMU 内核与引导标记 ----".to_string());
+    lines.push("resetprop ro.kernel.qemu 0".to_string());
+    lines.push("resetprop ro.boot.qemu 0".to_string());
+    lines.push(String::new());
+
+    // ---- 3. 核心设备身份 ----------------------------------------------------
+    lines.push("# ---- 3. 核心设备身份：型号与构建指纹（来自 StealthConfig）----".to_string());
+    lines.push(format!(
+        "resetprop ro.product.model {}",
+        shell_quote(stealth.model.trim())
+    ));
+    lines.push(format!(
+        "resetprop ro.build.fingerprint {}",
+        shell_quote(stealth.fingerprint.trim())
+    ));
+    lines.push(String::new());
+
+    lines.push("echo \"[AetherDroid] post-fs-data early boot stealth properties applied.\"".to_string());
+    lines.push("exit 0".to_string());
+
+    lines.join("\n") + "\n"
+}
+
+/// 生成 Magisk 模块的 `system.prop` 纯 `key=value` 属性文件。
+///
+/// 输出只包含设备身份（manufacturer / brand / model / device / board /
+/// fingerprint）与正式版构建状态（release-keys / user / 0 / 1），取值直接来自
+/// `StealthConfig`，与所选机型模板保持一致。文件不含注释、shell 转义或空行，
+/// 每个属性独占一行；取值中的空白会被归一化，防止换行注入额外属性。
+pub fn generate_system_prop(stealth: &crate::models::StealthConfig) -> String {
+    let entries: [(&str, &str); 10] = [
+        ("ro.product.manufacturer", stealth.manufacturer.as_str()),
+        ("ro.product.brand", stealth.brand.as_str()),
+        ("ro.product.model", stealth.model.as_str()),
+        ("ro.product.device", stealth.device.as_str()),
+        ("ro.product.board", stealth.board.as_str()),
+        ("ro.build.fingerprint", stealth.fingerprint.as_str()),
+        ("ro.build.tags", "release-keys"),
+        ("ro.build.type", "user"),
+        ("ro.debuggable", "0"),
+        ("ro.secure", "1"),
+    ];
+
+    let lines: Vec<String> = entries
+        .into_iter()
+        .map(|(key, value)| format!("{key}={}", single_line_prop_value(value)))
+        .collect();
+    lines.join("\n") + "\n"
+}
+
+/// 归一化 `system.prop` 的取值：把任意连续空白（含 CR/LF 与 Unicode 行分隔符）
+/// 折叠为单个空格并去掉首尾空白，保证单个属性只占一行。
+fn single_line_prop_value(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1216,280 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_quote("$(reboot)"), "'$(reboot)'");
+    }
+
+    // -----------------------------------------------------------------------
+    // v2：resetprop 深度 Bootloader / 分区属性
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn resetprop_script_covers_deep_bootloader_and_partition_props() {
+        let stealth = generate_stealth_config("pixel_8_pro");
+        let script = generate_resetprop_script(&stealth);
+
+        let expected = [
+            ("ro.boot.verifiedbootstate", "green".to_string()),
+            ("ro.boot.flash.locked", "1".to_string()),
+            ("ro.boot.vbmeta.device_state", "locked".to_string()),
+            ("ro.boot.warranty_bit", "0".to_string()),
+            (
+                "ro.system.build.fingerprint",
+                stealth.fingerprint.clone(),
+            ),
+            (
+                "ro.vendor.build.fingerprint",
+                stealth.fingerprint.clone(),
+            ),
+            ("ro.odm.build.fingerprint", stealth.fingerprint.clone()),
+            ("ro.product.vendor.model", stealth.model.clone()),
+            (
+                "ro.product.vendor.manufacturer",
+                stealth.manufacturer.clone(),
+            ),
+        ];
+        for (key, value) in expected {
+            let line = format!("resetprop {key} {}", shell_quote(value.trim()));
+            assert!(
+                script.lines().any(|candidate| candidate == line),
+                "缺少深度隐匿脚本行：{line}\n完整脚本：\n{script}"
+            );
+        }
+
+        // 原有 14 项关键属性仍全部保留。
+        for key in [
+            "ro.product.manufacturer",
+            "ro.product.brand",
+            "ro.product.model",
+            "ro.product.device",
+            "ro.product.board",
+            "ro.build.fingerprint",
+            "ro.serialno",
+            "ro.build.tags",
+            "ro.build.type",
+            "ro.debuggable",
+            "ro.secure",
+            "ro.kernel.qemu",
+            "ro.boot.qemu",
+            "ro.hardware",
+        ] {
+            assert!(
+                script.contains(format!("resetprop {key} ").as_str()),
+                "缺少原有属性：{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn resetprop_script_adds_adb_debug_props_when_enabled_with_safe_note() {
+        let mut stealth = generate_stealth_config("pixel_8_pro");
+        stealth.disable_adb_debug_props = true;
+
+        let script = generate_resetprop_script(&stealth);
+
+        for line in [
+            "resetprop persist.sys.usb.config none",
+            "resetprop init.svc.adbd stopped",
+        ] {
+            assert!(
+                script.lines().any(|candidate| candidate == line),
+                "启用 disable_adb_debug_props 时应包含：{line}"
+            );
+        }
+        // 安全提示以注释形式出现，且说明关闭 ADB 的风险与 init 状态属性的语义。
+        assert!(script
+            .lines()
+            .any(|line| line.starts_with("# 安全提示：") && line.contains("ADB")));
+        assert!(script
+            .lines()
+            .any(|line| line.starts_with("# 注：") && line.contains("init.svc.adbd")));
+        assert!(script.lines().any(|line| line == "exit 0"));
+        assert!(script.ends_with("exit 0\n"));
+    }
+
+    #[test]
+    fn resetprop_script_omits_adb_debug_props_when_disabled() {
+        let mut stealth = generate_stealth_config("pixel_8_pro");
+        stealth.disable_adb_debug_props = false;
+
+        let script = generate_resetprop_script(&stealth);
+
+        assert!(
+            !script.contains("persist.sys.usb.config"),
+            "关闭 disable_adb_debug_props 后不应出现 persist.sys.usb.config"
+        );
+        assert!(
+            !script.contains("init.svc.adbd"),
+            "关闭 disable_adb_debug_props 后不应出现 init.svc.adbd"
+        );
+        // 深度 Bootloader 属性与电池伪装不受该开关影响。
+        assert!(script
+            .lines()
+            .any(|line| line == "resetprop ro.boot.verifiedbootstate green"));
+        assert!(script
+            .lines()
+            .any(|line| line == "resetprop ro.boot.warranty_bit 0"));
+        assert!(script.contains("dumpsys battery set level 78"));
+    }
+
+    // -----------------------------------------------------------------------
+    // v2：post-fs-data.sh 早期启动脚本
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn post_fs_data_script_sets_early_boot_properties() {
+        let stealth = generate_stealth_config("pixel_8_pro");
+        let script = generate_post_fs_data_script(&stealth);
+
+        assert!(script.starts_with("#!/system/bin/sh\n"));
+        assert!(script.ends_with("exit 0\n"));
+        assert!(!script.contains('\r'), "脚本必须使用 LF 换行");
+        assert!(script.contains("# 机型模板：pixel_8_pro"));
+
+        let expected = [
+            ("ro.boot.verifiedbootstate", "green".to_string()),
+            ("ro.boot.flash.locked", "1".to_string()),
+            ("ro.boot.vbmeta.device_state", "locked".to_string()),
+            ("ro.kernel.qemu", "0".to_string()),
+            ("ro.boot.qemu", "0".to_string()),
+            ("ro.product.model", stealth.model.clone()),
+            ("ro.build.fingerprint", stealth.fingerprint.clone()),
+        ];
+        for (key, value) in expected {
+            let line = format!("resetprop {key} {}", shell_quote(value.trim()));
+            assert!(
+                script.lines().any(|candidate| candidate == line),
+                "post-fs-data 脚本缺少：{line}\n完整脚本：\n{script}"
+            );
+        }
+
+        // 取值来自传入的 StealthConfig，而不是写死的 Pixel 8 Pro。
+        let s24 = generate_stealth_config("galaxy_s24_ultra");
+        let s24_script = generate_post_fs_data_script(&s24);
+        assert!(s24_script
+            .lines()
+            .any(|line| line == "resetprop ro.product.model SM-S928B"));
+        assert!(s24_script
+            .lines()
+            .any(|line| line == format!("resetprop ro.build.fingerprint {}", s24.fingerprint)));
+        assert!(!s24_script.contains("Pixel 8 Pro"));
+
+        // 早期启动阶段不等待 boot_completed，也不触碰电池 dumpsys。
+        assert!(!script.contains("sys.boot_completed"));
+        assert!(!script.contains("sleep"));
+        assert!(!script.contains("dumpsys"));
+        assert!(script.contains("exit 1"), "resetprop 缺失时应显式报错退出");
+    }
+
+    #[test]
+    fn post_fs_data_script_quotes_shell_metacharacters() {
+        let mut stealth = generate_stealth_config("pixel_8_pro");
+        stealth.model = "Pixel 8 Pro; touch /tmp/pwned".to_string();
+        stealth.fingerprint = "google/husky/husky:14/$(reboot):user/release-keys".to_string();
+
+        let script = generate_post_fs_data_script(&stealth);
+
+        assert!(script
+            .lines()
+            .any(|line| line == "resetprop ro.product.model 'Pixel 8 Pro; touch /tmp/pwned'"));
+        assert!(script.lines().any(|line| {
+            line == "resetprop ro.build.fingerprint 'google/husky/husky:14/$(reboot):user/release-keys'"
+        }));
+        assert!(!script.lines().any(|line| line.trim() == "touch /tmp/pwned"));
+    }
+
+    #[test]
+    fn post_fs_data_script_sanitizes_profile_label_comment() {
+        let mut stealth = generate_stealth_config("pixel_8_pro");
+        stealth.profile_id = String::new();
+        assert!(generate_post_fs_data_script(&stealth).contains("# 机型模板：custom"));
+
+        stealth.profile_id = "x; rm -rf /".to_string();
+        let script = generate_post_fs_data_script(&stealth);
+        assert!(script.contains("# 机型模板：x__rm_-rf__"));
+        assert!(!script.lines().any(|line| line.contains("rm -rf /")));
+    }
+
+    // -----------------------------------------------------------------------
+    // v2：system.prop 属性文件
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn system_prop_matches_device_profile_and_build_state() {
+        let stealth = generate_stealth_config("pixel_8_pro");
+        let prop = generate_system_prop(&stealth);
+
+        assert!(prop.ends_with('\n'));
+        assert!(!prop.contains('\r'));
+        assert!(!prop.contains('#'), "system.prop 不应含注释行");
+
+        let lines: Vec<&str> = prop.lines().collect();
+        assert_eq!(lines.len(), 10, "应恰好输出 10 个属性");
+
+        let pairs: HashMap<&str, &str> = lines
+            .iter()
+            .map(|line| {
+                let (key, value) = line
+                    .split_once('=')
+                    .unwrap_or_else(|| panic!("system.prop 行缺少 '='：{line}"));
+                assert!(!key.is_empty() && !value.is_empty(), "空 key/value：{line}");
+                assert!(
+                    key.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '_'),
+                    "非法属性名：{key}"
+                );
+                (key, value)
+            })
+            .collect();
+        assert_eq!(pairs.len(), 10, "属性名不得重复");
+
+        let expected = [
+            ("ro.product.manufacturer", stealth.manufacturer.as_str()),
+            ("ro.product.brand", stealth.brand.as_str()),
+            ("ro.product.model", stealth.model.as_str()),
+            ("ro.product.device", stealth.device.as_str()),
+            ("ro.product.board", stealth.board.as_str()),
+            ("ro.build.fingerprint", stealth.fingerprint.as_str()),
+            ("ro.build.tags", "release-keys"),
+            ("ro.build.type", "user"),
+            ("ro.debuggable", "0"),
+            ("ro.secure", "1"),
+        ];
+        for (key, value) in expected {
+            assert_eq!(pairs.get(key), Some(&value), "system.prop 取值不符：{key}");
+        }
+        assert!(pairs["ro.build.fingerprint"].ends_with(":user/release-keys"));
+
+        // 与另一机型模板联动：输出应随 StealthConfig 变化。
+        let s24 = generate_stealth_config("galaxy_s24_ultra");
+        let s24_prop = generate_system_prop(&s24);
+        assert!(s24_prop.lines().any(|line| line == "ro.product.model=SM-S928B"));
+        assert!(s24_prop
+            .lines()
+            .any(|line| line == format!("ro.build.fingerprint={}", s24.fingerprint)));
+        assert!(s24_prop.lines().any(|line| line == "ro.product.manufacturer=Samsung"));
+        assert!(!s24_prop.contains("Pixel 8 Pro"));
+    }
+
+    #[test]
+    fn system_prop_keeps_one_key_per_line_for_whitespace_values() {
+        let mut stealth = generate_stealth_config("pixel_8_pro");
+        stealth.model = "  Pixel 8 Pro \r\nro.debuggable=1  ".to_string();
+        stealth.board = "husky\u{2028}extra".to_string();
+
+        let prop = generate_system_prop(&stealth);
+        let lines: Vec<&str> = prop.lines().collect();
+
+        assert_eq!(lines.len(), 10, "空白与换行不得注入额外属性行");
+        assert!(lines.contains(&"ro.product.model=Pixel 8 Pro ro.debuggable=1"));
+        assert!(!lines.contains(&"ro.debuggable=1"), "注入的调试属性不得独立成行");
+        let debug_lines: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("ro.debuggable="))
+            .collect();
+        assert_eq!(debug_lines, vec!["ro.debuggable=0"]);
+        assert!(lines.contains(&"ro.product.board=husky extra"));
+        assert!(prop.ends_with('\n'));
+        assert!(!prop.contains('\r'));
     }
 
     // -----------------------------------------------------------------------

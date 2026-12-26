@@ -243,3 +243,17 @@ pub struct ActionResult {
     pub message: String,
     pub details: Option<String>,
 }
+
+/// 高阶 scrcpy 流畅投屏启动参数
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrcpyLaunchRequest {
+    pub instance_id: String,
+    pub package_name: Option<String>,
+    pub always_on_top: bool,
+    pub borderless: bool,
+    pub stay_awake: bool,
+    pub max_fps: Option<u32>,
+    pub bit_rate: Option<String>,
+}
+

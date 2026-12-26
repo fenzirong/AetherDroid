@@ -3,9 +3,12 @@ import {
   Box,
   CheckCircle2,
   Cpu,
+  Disc3,
+  Download,
   ExternalLink,
   FolderOpen,
   Gauge,
+  HardDrive,
   Layers,
   Loader2,
   MonitorPlay,
@@ -26,7 +29,7 @@ import type {
   RuntimeToolStatus,
 } from "../types/aether";
 import { cn } from "../lib/utils";
-import { api, pickFile, openExternalUrl } from "../lib/api";
+import { api, pickFile, pickFolder, openExternalUrl } from "../lib/api";
 import {
   Card,
   CardHeader,
@@ -66,6 +69,12 @@ const FPS_PRESETS = [30, 60, 90, 120];
 const BITRATE_OPTIONS = ["4M", "8M", "16M", "32M", "64M"];
 const WHPX_GUIDE_URL = "https://learn.microsoft.com/windows/wsl/install";
 const WSA_FALLBACK_URL = "https://github.com/MustardChef/WSABuilds";
+
+type DiskSizeGb = 16 | 32 | 64 | 128;
+
+const DISK_SIZE_OPTIONS: ReadonlyArray<DiskSizeGb> = [16, 32, 64, 128];
+const DEFAULT_DISK_PATH = "D:\\AndroidImages\\blissos-data.qcow2";
+const DEFAULT_DISK_FILENAME = "blissos-data.qcow2";
 
 const TOOL_META: ReadonlyArray<ToolMeta> = [
   {
@@ -145,6 +154,12 @@ export function SettingsPage(props: {
   const [saving, setSaving] = useState(false);
   const [redetecting, setRedetecting] = useState(false);
   const [pickingKey, setPickingKey] = useState<ToolKey | null>(null);
+  const [installingTool, setInstallingTool] = useState<ToolKey | null>(null);
+  const [diskPath, setDiskPath] = useState(DEFAULT_DISK_PATH);
+  const [diskSizeGb, setDiskSizeGb] = useState<DiskSizeGb>(32);
+  const [creatingDisk, setCreatingDisk] = useState(false);
+  const [pickingDisk, setPickingDisk] = useState(false);
+  const [lastDiskResult, setLastDiskResult] = useState<string | null>(null);
 
   const settingsKey = JSON.stringify(settings);
 
@@ -152,7 +167,15 @@ export function SettingsPage(props: {
     setForm(JSON.parse(settingsKey) as RuntimeSettings);
   }, [settingsKey]);
 
-  const busy = saving || redetecting;
+  // 保存、检测、浏览、一键安装与磁盘创建互斥执行，避免并发操作互相覆盖状态。
+  const busy =
+    saving ||
+    redetecting ||
+    pickingKey !== null ||
+    installingTool !== null ||
+    creatingDisk ||
+    pickingDisk;
+  const controlsLocked = busy;
 
   const tools = useMemo<
     Array<{ meta: ToolMeta; status: RuntimeToolStatus | null }>
@@ -218,7 +241,7 @@ export function SettingsPage(props: {
   };
 
   const handleBrowse = async (meta: ToolMeta) => {
-    if (pickingKey !== null || busy) return;
+    if (busy) return;
     setPickingKey(meta.key);
     try {
       const selected = firstPickedPath(
@@ -233,7 +256,7 @@ export function SettingsPage(props: {
   };
 
   const handleRedetect = async () => {
-    if (redetecting || saving) return;
+    if (busy) return;
     setRedetecting(true);
     try {
       await onRedetect();
@@ -245,8 +268,90 @@ export function SettingsPage(props: {
     }
   };
 
+  const handleInstallTool = async (meta: ToolMeta) => {
+    if (controlsLocked) return;
+    setInstallingTool(meta.key);
+    try {
+      const result = await api.installRuntimeTool(meta.key);
+      if (!result.ok) {
+        onNotify("error", result.message || `${meta.name} 安装失败`);
+        return;
+      }
+      onNotify("success", result.message || `${meta.name} 已通过 winget 安装完成`);
+      try {
+        await onRedetect();
+      } catch (error) {
+        onNotify(
+          "error",
+          `安装完成，但重新检测环境失败：${errorText(error, "未知错误")}`,
+        );
+      }
+    } catch (error) {
+      onNotify("error", errorText(error, `一键安装 ${meta.name} 失败`));
+    } finally {
+      setInstallingTool(null);
+    }
+  };
+
+  const handlePickDisk = async () => {
+    if (controlsLocked) return;
+    setPickingDisk(true);
+    try {
+      const directory = firstPickedPath(await pickFolder());
+      if (directory) {
+        const currentName = diskPath.trim().split(/[\\/]/).pop() ?? "";
+        const fileName = /\.qcow2$/i.test(currentName)
+          ? currentName
+          : DEFAULT_DISK_FILENAME;
+        const separator = directory.includes("\\") ? "\\" : "/";
+        setDiskPath(
+          `${directory.replace(/[\\/]+$/, "")}${separator}${fileName}`,
+        );
+      }
+    } catch (error) {
+      onNotify("error", errorText(error, "选择 QCOW2 磁盘保存目录失败"));
+    } finally {
+      setPickingDisk(false);
+    }
+  };
+
+  const handleCreateDisk = async () => {
+    if (controlsLocked) return;
+    const target = diskPath.trim();
+    if (!target) {
+      onNotify("error", "请输入或选择 QCOW2 虚拟磁盘的保存路径");
+      return;
+    }
+    if (!/\.qcow2$/i.test(target)) {
+      onNotify(
+        "error",
+        "磁盘路径需以 .qcow2 结尾，例如 D:\\AndroidImages\\blissos-data.qcow2",
+      );
+      return;
+    }
+
+    setCreatingDisk(true);
+    setLastDiskResult(null);
+    try {
+      const result = await api.createQcow2Disk(target, diskSizeGb);
+      if (!result.ok) {
+        onNotify("error", result.message || "创建 QCOW2 虚拟磁盘失败");
+        return;
+      }
+      setLastDiskResult(result.details ?? result.message);
+      onNotify(
+        "success",
+        result.message || `已创建 ${diskSizeGb} GB QCOW2 虚拟磁盘`,
+      );
+    } catch (error) {
+      onNotify("error", errorText(error, "创建 QCOW2 虚拟磁盘失败"));
+    } finally {
+      setCreatingDisk(false);
+    }
+  };
+
   const handleSave = async () => {
-    if (saving || redetecting) return;
+    if (busy) return;
 
     const bitRate = form.scrcpyBitRate.trim().toUpperCase();
     if (
@@ -541,25 +646,160 @@ export function SettingsPage(props: {
                     </p>
                   </div>
 
-                  <div className="mt-auto flex items-center justify-between gap-2 border-t border-white/[0.06] pt-3">
-                    <span className="text-[11px] text-zinc-600">
-                      保存并重新检测后生效
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => handleOpen(downloadUrl)}
-                      className="h-8 shrink-0 rounded-lg px-2.5 text-xs text-blue-300 hover:bg-blue-500/10 hover:text-blue-200"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      前往下载
-                    </Button>
+                  <div className="mt-auto space-y-2.5 border-t border-white/[0.06] pt-3">
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleInstallTool(meta)}
+                        disabled={controlsLocked}
+                        className="h-8 min-w-0 flex-1 rounded-lg border border-blue-400/25 bg-blue-500/15 px-3 text-xs text-blue-200 hover:bg-blue-500/25"
+                      >
+                        {installingTool === meta.key ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        {installingTool === meta.key
+                          ? "正在安装…"
+                          : "一键安装 (winget)"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleOpen(downloadUrl)}
+                        disabled={installingTool === meta.key}
+                        className="h-8 shrink-0 rounded-lg px-2.5 text-xs text-blue-300 hover:bg-blue-500/10 hover:text-blue-200"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        前往下载
+                      </Button>
+                    </div>
+                    <p className="text-[11px] leading-5 text-zinc-600">
+                      {installingTool === meta.key
+                        ? "正在通过 winget 安装，完成后会自动重新检测环境…"
+                        : "通过 winget 一键安装，成功后自动重新检测环境"}
+                    </p>
                   </div>
                 </CardContent>
               </Card>
             );
           })}
         </div>
+
+        <Card className={cn(PANEL_CLASS, "relative overflow-hidden")}>
+          <div className="pointer-events-none absolute -right-20 -top-24 h-56 w-56 rounded-full bg-emerald-500/[0.08] blur-3xl" />
+          <CardContent className="relative flex flex-col gap-5 p-5 xl:flex-row xl:items-center">
+            <div className="flex items-center gap-3 xl:w-[320px] xl:shrink-0">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/20 bg-emerald-500/10 text-emerald-300">
+                <HardDrive className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-base font-medium text-zinc-100">
+                  一键创建 Android 虚拟磁盘 (QCOW2)
+                </p>
+                <p className="mt-0.5 text-xs leading-5 text-zinc-500">
+                  QCOW2 按需分配空间：初始占用极小，写入数据时才动态增长，适合作为
+                  Bliss OS / Android-x86 的数据盘。
+                </p>
+              </div>
+            </div>
+
+            <div className="min-w-0 flex-1 space-y-3">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="qcow2-disk-path"
+                  className="block text-xs font-medium text-zinc-300"
+                >
+                  QCOW2 磁盘保存路径
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="qcow2-disk-path"
+                    type="text"
+                    value={diskPath}
+                    onChange={(event) => {
+                      setDiskPath(event.currentTarget.value);
+                      setLastDiskResult(null);
+                    }}
+                    placeholder={DEFAULT_DISK_PATH}
+                    spellCheck={false}
+                    autoComplete="off"
+                    disabled={controlsLocked}
+                    className={cn(INPUT_CLASS, "min-w-0 flex-1 font-mono text-xs")}
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void handlePickDisk()}
+                    disabled={controlsLocked}
+                    className="h-9 shrink-0 rounded-lg border-white/[0.1] bg-transparent px-3 text-zinc-200 hover:bg-white/[0.06]"
+                  >
+                    {pickingDisk ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    )}
+                    选择目录
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-zinc-300">
+                    磁盘容量
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {DISK_SIZE_OPTIONS.map((size) => {
+                      const selected = diskSizeGb === size;
+                      return (
+                        <button
+                          key={size}
+                          type="button"
+                          onClick={() => setDiskSizeGb(size)}
+                          disabled={controlsLocked}
+                          aria-pressed={selected}
+                          className={cn(
+                            "h-7 rounded-md border px-2.5 font-mono text-[11px] transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            selected
+                              ? "border-emerald-400/40 bg-emerald-500/10 text-emerald-200"
+                              : "border-white/[0.07] bg-white/[0.025] text-zinc-400 hover:border-white/[0.14] hover:text-zinc-200",
+                          )}
+                        >
+                          {size}GB
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <Button
+                  onClick={() => void handleCreateDisk()}
+                  disabled={controlsLocked}
+                  className="h-9 shrink-0 rounded-lg bg-emerald-600 px-4 text-white shadow-[0_6px_20px_rgba(5,150,105,0.25)] hover:bg-emerald-500"
+                >
+                  {creatingDisk ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Disc3 className="h-4 w-4" />
+                  )}
+                  {creatingDisk ? "正在创建…" : "一键创建 QCOW2 虚拟磁盘"}
+                </Button>
+              </div>
+
+              {lastDiskResult ? (
+                <p className="break-all rounded-lg border border-emerald-400/15 bg-emerald-500/[0.06] px-3 py-2 font-mono text-[11px] leading-5 text-emerald-200/90">
+                  {lastDiskResult}
+                </p>
+              ) : (
+                <p className="text-[11px] leading-5 text-zinc-500">
+                  使用 QEMU 自带的 qemu-img 创建，路径需以 .qcow2
+                  结尾；例如 D:\AndroidImages\blissos-data.qcow2。
+                </p>
+              )}
+            </div>
+          </CardContent>
+        </Card>
       </section>
 
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">

@@ -9,6 +9,7 @@ import type {
   EnvironmentStatus,
   HostTelemetry,
   RuntimeSettings,
+  ScrcpyLaunchRequest,
   StealthAuditItem,
   StealthAuditReport,
   StealthConfig,
@@ -1069,11 +1070,11 @@ async function mockExportStealthBundle(
 
   const separator = directory.includes("\\") ? "\\" : "/";
   const bundlePath = `${directory.replace(/[\\/]+$/, "")}${separator}aether-${instance.id}-stealth`;
-  appendLog(instanceId, "SUCCESS", `隐身诊断包已导出：${bundlePath}`);
+  appendLog(instanceId, "SUCCESS", `完整 Magisk 模块包已导出：${bundlePath}`);
   return {
     ok: true,
     message: "隐身诊断包已导出",
-    details: `resetprop.sh、audit-report.json、device-profile.json → ${bundlePath}`,
+    details: `module.prop、post-fs-data.sh、service.sh、system.prop、qemu-launch.bat → ${bundlePath}`,
   };
 }
 
@@ -1372,6 +1373,227 @@ async function mockGetHostTelemetry(): Promise<HostTelemetry> {
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
+ * 浏览器预览 mock：v0.2.0 运行时安装、QCOW2 磁盘、电池仿真与高级投屏
+ * ──────────────────────────────────────────────────────────────────────── */
+
+type RuntimeToolId = "qemu" | "adb" | "scrcpy";
+
+const WINGET_PACKAGE_IDS: Record<RuntimeToolId, string> = {
+  qemu: "SoftwareFreedomConservancy.QEMU",
+  adb: "Google.PlatformTools",
+  scrcpy: "Genymobile.scrcpy",
+};
+
+const WINGET_FALLBACK_PATHS: Record<RuntimeToolId, string> = {
+  qemu: "C:\\Program Files\\qemu\\qemu-system-x86_64.exe",
+  adb: "C:\\AetherDroid\\runtime\\platform-tools\\adb.exe",
+  scrcpy: "C:\\Program Files\\scrcpy\\scrcpy.exe",
+};
+
+const TOOL_DISPLAY_NAMES: Record<RuntimeToolId, string> = {
+  qemu: "QEMU",
+  adb: "ADB",
+  scrcpy: "scrcpy",
+};
+
+function isRuntimeToolId(value: string): value is RuntimeToolId {
+  return value === "qemu" || value === "adb" || value === "scrcpy";
+}
+
+async function mockInstallRuntimeTool(toolId: RuntimeToolId): Promise<ActionResult> {
+  await wait(900, 1400);
+  if (!isRuntimeToolId(toolId)) {
+    return {
+      ok: false,
+      message: `不支持的运行时工具：${String(toolId)}`,
+      details: null,
+    };
+  }
+
+  const settingsField: "qemuPath" | "adbPath" | "scrcpyPath" =
+    toolId === "qemu" ? "qemuPath" : toolId === "adb" ? "adbPath" : "scrcpyPath";
+  if (!store.settings[settingsField].trim()) {
+    store.settings[settingsField] = WINGET_FALLBACK_PATHS[toolId];
+  }
+
+  const name = TOOL_DISPLAY_NAMES[toolId];
+  return {
+    ok: true,
+    message: `${name} 已通过 winget 安装完成`,
+    details: `winget install --id ${WINGET_PACKAGE_IDS[toolId]} --silent --accept-package-agreements --accept-source-agreements`,
+  };
+}
+
+const QCOW2_DEFAULT_FILE_NAME = "blissos-data.qcow2";
+
+async function mockCreateQcow2Disk(
+  diskPath: string,
+  sizeGb: number,
+): Promise<ActionResult> {
+  await wait(650, 1050);
+  const target = diskPath.trim();
+  if (!target) {
+    return {
+      ok: false,
+      message: "请输入 QCOW2 虚拟磁盘的保存路径。",
+      details: null,
+    };
+  }
+  if (!/\.qcow2$/i.test(target)) {
+    return {
+      ok: false,
+      message: `磁盘路径需以 .qcow2 结尾，例如 D:\\AndroidImages\\${QCOW2_DEFAULT_FILE_NAME}。`,
+      details: null,
+    };
+  }
+  if (!Number.isInteger(sizeGb) || sizeGb < 1 || sizeGb > 2048) {
+    return {
+      ok: false,
+      message: "虚拟磁盘容量需为 1–2048 GB 的整数。",
+      details: null,
+    };
+  }
+
+  const details = `qemu-img create -f qcow2 "${target}" ${sizeGb}G`;
+  const activeId = store.activeInstanceId;
+  if (activeId && store.instances.some((item) => item.id === activeId)) {
+    appendLog(
+      activeId,
+      "SUCCESS",
+      `已创建可动态扩容的 QCOW2 虚拟磁盘（${sizeGb} GB）：${target}`,
+    );
+  }
+  return {
+    ok: true,
+    message: `已创建 ${sizeGb} GB QCOW2 虚拟磁盘：${target}`,
+    details,
+  };
+}
+
+const BATTERY_LEVEL_MIN = 15;
+const BATTERY_LEVEL_MAX = 95;
+const BATTERY_TEMP_TENTHS_MIN = 260;
+const BATTERY_TEMP_TENTHS_MAX = 380;
+
+async function mockSimulateRealisticBattery(
+  instanceId: string,
+  level: number,
+  charging: boolean,
+  tempTenths: number,
+): Promise<ActionResult> {
+  await wait(260, 400);
+  const instance = requireInstance(instanceId);
+
+  if (!Number.isInteger(level) || level < BATTERY_LEVEL_MIN || level > BATTERY_LEVEL_MAX) {
+    return {
+      ok: false,
+      message: `电池电量需为 ${BATTERY_LEVEL_MIN}–${BATTERY_LEVEL_MAX} 的整数百分比。`,
+      details: null,
+    };
+  }
+  if (
+    !Number.isInteger(tempTenths) ||
+    tempTenths < BATTERY_TEMP_TENTHS_MIN ||
+    tempTenths > BATTERY_TEMP_TENTHS_MAX
+  ) {
+    return {
+      ok: false,
+      message: "电池温度需在 26.0–38.0°C（以 0.1°C 为单位）之间。",
+      details: null,
+    };
+  }
+  if (instance.status !== "running") {
+    appendLog(instanceId, "WARN", "ADB 电池仿真被拒绝：实例尚未运行");
+    return {
+      ok: false,
+      message: "实例尚未运行，无法通过 ADB 应用电池仿真。",
+      details: null,
+    };
+  }
+
+  const isCharging = Boolean(charging);
+  const temperature = (tempTenths / 10).toFixed(1);
+  // Android BatteryManager：2 = BATTERY_STATUS_CHARGING，3 = BATTERY_STATUS_DISCHARGING
+  const batteryStatus = isCharging ? 2 : 3;
+  const details = `adb -s 127.0.0.1:${instance.adbPort} shell "dumpsys battery set level ${level}; dumpsys battery set status ${batteryStatus}; dumpsys battery set temperature ${tempTenths}"`;
+  appendLog(
+    instanceId,
+    "SUCCESS",
+    `ADB 电池与温度仿真已应用：电量 ${level}% · ${isCharging ? "充电中" : "放电中"} · ${temperature}°C（原始温度值 ${tempTenths}）`,
+  );
+  return {
+    ok: true,
+    message: `已应用真实电池仿真：${level}% · ${isCharging ? "充电中" : "放电中"} · ${temperature}°C`,
+    details,
+  };
+}
+
+async function mockLaunchScrcpyAdvanced(
+  req: ScrcpyLaunchRequest,
+): Promise<ActionResult> {
+  await wait(160, 280);
+  const instance = requireInstance(req.instanceId);
+  if (instance.status !== "running") {
+    appendLog(instance.id, "WARN", "scrcpy 高级投屏启动被拒绝：实例尚未运行");
+    return {
+      ok: false,
+      message: "实例尚未运行，请先启动后再开启 scrcpy 投屏。",
+      details: null,
+    };
+  }
+
+  const scrcpyPath = store.settings.scrcpyPath.trim();
+  if (!scrcpyPath) {
+    return {
+      ok: false,
+      message: "尚未配置 scrcpy 路径，请前往「运行设置」完成配置。",
+      details: null,
+    };
+  }
+
+  const pkg = req.packageName?.trim() || null;
+  if (pkg) {
+    const apps = store.apps.get(instance.id) ?? [];
+    if (!apps.some((app) => app.packageName === pkg)) {
+      return {
+        ok: false,
+        message: `应用 ${pkg} 未安装在当前实例中。`,
+        details: null,
+      };
+    }
+  }
+
+  const fps =
+    req.maxFps !== null && Number.isFinite(req.maxFps)
+      ? Math.min(120, Math.max(15, Math.round(req.maxFps)))
+      : store.settings.scrcpyMaxFps;
+  const requestedBitRate = req.bitRate?.trim().toUpperCase() ?? "";
+  const bitRate = /^\d+(?:\.\d+)?[MG]$/.test(requestedBitRate)
+    ? requestedBitRate
+    : store.settings.scrcpyBitRate;
+
+  const args = [
+    "--serial",
+    `127.0.0.1:${instance.adbPort}`,
+    "--max-fps",
+    String(fps),
+    "--video-bit-rate",
+    bitRate,
+    ...(req.alwaysOnTop ? ["--always-on-top"] : []),
+    ...(req.borderless ? ["--window-borderless"] : []),
+    ...(req.stayAwake ? ["--stay-awake"] : []),
+    ...(pkg ? [`--start-app=${pkg}`] : []),
+  ].join(" ");
+
+  appendLog(instance.id, "INFO", `scrcpy 高级投屏已启动：${args}`);
+  return {
+    ok: true,
+    message: pkg ? `正在投屏并打开 ${pkg}` : "scrcpy 投屏已启动",
+    details: `scrcpy ${args}`,
+  };
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
  * 对外 API：Tauri invoke + 浏览器 mock 回退
  * ──────────────────────────────────────────────────────────────────────── */
 
@@ -1394,6 +1616,18 @@ export const api = {
     return isTauriRuntime()
       ? invokeCommand<EnvironmentStatus>("detect_environment", "detectEnvironment")
       : mockDetectEnvironment();
+  },
+
+  installRuntimeTool(toolId: RuntimeToolId): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("install_runtime_tool", { toolId })
+      : mockInstallRuntimeTool(toolId);
+  },
+
+  createQcow2Disk(diskPath: string, sizeGb: number): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("create_qcow2_disk", { diskPath, sizeGb })
+      : mockCreateQcow2Disk(diskPath, sizeGb);
   },
 
   getHostTelemetry(): Promise<HostTelemetry> {
@@ -1466,6 +1700,12 @@ export const api = {
       : mockLaunchScrcpy(instanceId, packageName);
   },
 
+  launchScrcpyAdvanced(req: ScrcpyLaunchRequest): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("launch_scrcpy_advanced", { req })
+      : mockLaunchScrcpyAdvanced(req);
+  },
+
   listInstalledApps(instanceId: string): Promise<AndroidAppInfo[]> {
     return isTauriRuntime()
       ? invokeCommand<AndroidAppInfo[]>("list_installed_apps", "listInstalledApps", {
@@ -1503,6 +1743,22 @@ export const api = {
           instanceId,
         })
       : mockApplyStealthScript(instanceId);
+  },
+
+  simulateRealisticBattery(
+    instanceId: string,
+    level: number,
+    charging: boolean,
+    tempTenths: number,
+  ): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("simulate_realistic_battery", {
+          instanceId,
+          level,
+          charging,
+          tempTenths,
+        })
+      : mockSimulateRealisticBattery(instanceId, level, charging, tempTenths);
   },
 
   exportStealthBundle(instanceId: string, targetDir: string): Promise<ActionResult> {

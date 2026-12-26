@@ -23,7 +23,9 @@ import {
   Shuffle,
   Smartphone,
   Terminal,
+  Thermometer,
   XCircle,
+  Zap,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type {
@@ -141,6 +143,42 @@ const TABS: ReadonlyArray<{ key: LabTab; label: string; icon: LucideIcon }> = [
   { key: "qemu", label: "QEMU 隐匿命令行预览", icon: Cpu },
 ];
 
+/**
+ * 电池仿真的真实手机取值区间：
+ * - 电量 15%–95%：刻意避开 0% / 100% 这类模拟器恒定值；
+ * - 温度 26.0°C–38.0°C：按 0.1°C 为一档，对应 Android 的 tempTenths 整数。
+ */
+const BATTERY_LEVEL_MIN = 15;
+const BATTERY_LEVEL_MAX = 95;
+const BATTERY_TEMP_TENTHS_MIN = 260;
+const BATTERY_TEMP_TENTHS_MAX = 380;
+const DEFAULT_BATTERY_LEVEL = 68;
+const DEFAULT_BATTERY_TEMP_TENTHS = 315;
+
+const MAGISK_BUNDLE_FILES =
+  "module.prop + post-fs-data.sh + service.sh + system.prop + qemu-launch.bat";
+
+function clampBatteryLevel(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_BATTERY_LEVEL;
+  return Math.min(BATTERY_LEVEL_MAX, Math.max(BATTERY_LEVEL_MIN, Math.round(value)));
+}
+
+function clampBatteryTempTenths(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_BATTERY_TEMP_TENTHS;
+  return Math.min(
+    BATTERY_TEMP_TENTHS_MAX,
+    Math.max(BATTERY_TEMP_TENTHS_MIN, Math.round(value)),
+  );
+}
+
+function formatTemperature(tenths: number): string {
+  return `${(tenths / 10).toFixed(1)}°C`;
+}
+
+function randomIntInRange(min: number, max: number): number {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -241,6 +279,12 @@ export function StealthLabPage(props: {
   const [saving, setSaving] = useState(false);
   const [randomizing, setRandomizing] = useState(false);
   const [selectingProfile, setSelectingProfile] = useState<string | null>(null);
+  const [batteryLevel, setBatteryLevel] = useState(DEFAULT_BATTERY_LEVEL);
+  const [batteryTempTenths, setBatteryTempTenths] = useState(
+    DEFAULT_BATTERY_TEMP_TENTHS,
+  );
+  const [batteryCharging, setBatteryCharging] = useState(false);
+  const [batteryApplying, setBatteryApplying] = useState(false);
 
   const stealthKey = instance
     ? `${instance.id}:${JSON.stringify(instance.stealth)}`
@@ -259,6 +303,7 @@ export function StealthLabPage(props: {
     exporting ||
     saving ||
     randomizing ||
+    batteryApplying ||
     selectingProfile !== null;
   const safeScore = report
     ? Math.min(100, Math.max(0, Math.round(report.score)))
@@ -343,7 +388,7 @@ export function StealthLabPage(props: {
       }
       onNotify(
         "success",
-        outcome?.message || "Magisk 模块包已导出到所选目录",
+        outcome?.message || "完整 Magisk 模块包已导出到所选目录",
       );
     } catch (error) {
       onNotify("error", errorText(error, "导出 Magisk 模块包失败"));
@@ -436,6 +481,49 @@ export function StealthLabPage(props: {
       next[key] = value;
       return next;
     });
+  };
+
+  const handleRandomBattery = () => {
+    if (busy) return;
+    setBatteryLevel(
+      randomIntInRange(BATTERY_LEVEL_MIN, BATTERY_LEVEL_MAX),
+    );
+    setBatteryTempTenths(
+      randomIntInRange(BATTERY_TEMP_TENTHS_MIN, BATTERY_TEMP_TENTHS_MAX),
+    );
+  };
+
+  const handleApplyBattery = async () => {
+    if (!instance || busy) return;
+    const level = clampBatteryLevel(batteryLevel);
+    const tempTenths = clampBatteryTempTenths(batteryTempTenths);
+    if (instance.status !== "running") {
+      onNotify("info", "实例尚未运行，请先启动实例后再通过 ADB 应用电池仿真");
+      return;
+    }
+    setBatteryApplying(true);
+    try {
+      const outcome = actionOutcome(
+        await api.simulateRealisticBattery(
+          instance.id,
+          level,
+          batteryCharging,
+          tempTenths,
+        ),
+      );
+      if (outcome && !outcome.ok) {
+        throw new Error(outcome.message || "ADB 应用电池仿真失败");
+      }
+      onNotify(
+        "success",
+        outcome?.message ||
+          `电池仿真已应用：${level}% · ${batteryCharging ? "充电中" : "放电中"} · ${formatTemperature(tempTenths)}`,
+      );
+    } catch (error) {
+      onNotify("error", errorText(error, "ADB 应用电池仿真失败"));
+    } finally {
+      setBatteryApplying(false);
+    }
   };
 
   const handleCopy = async (
@@ -578,45 +666,54 @@ export function StealthLabPage(props: {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 xl:max-w-[560px] xl:justify-end">
-              <Button
-                variant="secondary"
-                onClick={handleAudit}
-                disabled={!hasInstance || busy}
-                className="h-9 rounded-lg border border-white/[0.08] bg-white/[0.05] px-3.5 text-zinc-200 hover:bg-white/[0.09]"
-              >
-                {auditing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <RefreshCw className="h-4 w-4" />
-                )}
-                重新体检
-              </Button>
-              <Button
-                onClick={handleApply}
-                disabled={!hasInstance || busy}
-                className="h-9 rounded-lg bg-blue-600 px-3.5 text-white shadow-[0_6px_20px_rgba(37,99,235,0.25)] hover:bg-blue-500"
-              >
-                {applying ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Terminal className="h-4 w-4" />
-                )}
-                ADB 下发脚本
-              </Button>
-              <Button
-                variant="outline"
-                onClick={handleExport}
-                disabled={!hasInstance || busy}
-                className="h-9 rounded-lg border-white/[0.1] bg-transparent px-3.5 text-zinc-200 hover:bg-white/[0.06]"
-              >
-                {exporting ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <FolderDown className="h-4 w-4" />
-                )}
-                导出 Magisk 模块包
-              </Button>
+            <div className="flex min-w-0 flex-col gap-2 xl:max-w-[620px] xl:items-end">
+              <div className="flex flex-wrap items-center gap-2 xl:justify-end">
+                <Button
+                  variant="secondary"
+                  onClick={handleAudit}
+                  disabled={!hasInstance || busy}
+                  className="h-9 rounded-lg border border-white/[0.08] bg-white/[0.05] px-3.5 text-zinc-200 hover:bg-white/[0.09]"
+                >
+                  {auditing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-4 w-4" />
+                  )}
+                  重新体检
+                </Button>
+                <Button
+                  onClick={handleApply}
+                  disabled={!hasInstance || busy}
+                  className="h-9 rounded-lg bg-blue-600 px-3.5 text-white shadow-[0_6px_20px_rgba(37,99,235,0.25)] hover:bg-blue-500"
+                >
+                  {applying ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Terminal className="h-4 w-4" />
+                  )}
+                  ADB 下发脚本
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={handleExport}
+                  disabled={!hasInstance || busy}
+                  className="h-9 rounded-lg border-white/[0.1] bg-transparent px-3.5 text-zinc-200 hover:bg-white/[0.06]"
+                >
+                  {exporting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <FolderDown className="h-4 w-4" />
+                  )}
+                  导出 Magisk 模块包
+                </Button>
+              </div>
+              <p className="text-[11px] leading-5 text-zinc-500 xl:text-right">
+                Magisk 模块包现导出完整内容：
+                <span className="font-mono text-zinc-400">
+                  module.prop + post-fs-data.sh + service.sh + system.prop +
+                  qemu-launch.bat
+                </span>
+              </p>
             </div>
           </div>
 
@@ -863,6 +960,221 @@ export function StealthLabPage(props: {
         </CardContent>
       </Card>
 
+      <Card
+        className={cn(
+          PANEL_CLASS,
+          "relative overflow-hidden border-emerald-400/[0.12]",
+        )}
+      >
+        <div className="pointer-events-none absolute -right-24 -top-28 h-64 w-64 rounded-full bg-emerald-500/[0.07] blur-3xl" />
+        <CardHeader className="relative border-b border-white/[0.06] p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div className="flex min-w-0 items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/20 bg-emerald-500/10 text-emerald-300">
+                <BatteryCharging className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <CardTitle className="text-[15px] font-medium text-zinc-100">
+                  实时电池与温度仿真（防恒定 100% 模拟器特征）
+                </CardTitle>
+                <CardDescription className="mt-1 text-xs leading-5 text-zinc-400">
+                  恒定 100% 电量、固定温度是识别模拟器的常见特征。设置贴近真机的电量与温度后，通过
+                  ADB 的 dumpsys battery 写入运行实例，并同步充放电状态与温度读数。
+                </CardDescription>
+              </div>
+            </div>
+            <Badge className="shrink-0 border-emerald-400/25 bg-emerald-400/10 text-emerald-300">
+              <span className="mr-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              ADB dumpsys battery
+            </Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="relative space-y-4 p-5">
+          <div className="grid gap-3 lg:grid-cols-2">
+            <div className="rounded-xl border border-white/[0.06] bg-zinc-950/40 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="battery-level-slider"
+                  className="flex items-center gap-2 text-sm font-medium text-zinc-200"
+                >
+                  <BatteryCharging className="h-4 w-4 text-emerald-300" />
+                  电池电量
+                </label>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-md border px-2 py-0.5 font-mono text-xs",
+                    batteryLevel <= 25
+                      ? "border-rose-400/25 bg-rose-500/10 text-rose-200"
+                      : batteryLevel <= 50
+                        ? "border-amber-400/25 bg-amber-500/10 text-amber-200"
+                        : "border-emerald-400/25 bg-emerald-500/10 text-emerald-200",
+                  )}
+                >
+                  {batteryLevel}%
+                </span>
+              </div>
+              <input
+                id="battery-level-slider"
+                type="range"
+                min={BATTERY_LEVEL_MIN}
+                max={BATTERY_LEVEL_MAX}
+                step={1}
+                value={batteryLevel}
+                onChange={(event) =>
+                  setBatteryLevel(
+                    clampBatteryLevel(Number(event.currentTarget.value)),
+                  )
+                }
+                disabled={busy}
+                aria-label="电池电量百分比滑块"
+                className="mt-4 h-1.5 w-full cursor-pointer accent-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              <div className="mt-3 flex items-center justify-between gap-3">
+                <span className="font-mono text-[10px] text-zinc-600">
+                  {BATTERY_LEVEL_MIN}%
+                </span>
+                <ProgressBar
+                  value={batteryLevel}
+                  colorClass={cn(
+                    batteryLevel <= 25
+                      ? "bg-rose-500"
+                      : batteryLevel <= 50
+                        ? "bg-amber-400"
+                        : "bg-emerald-500",
+                  )}
+                  className="max-w-[180px] flex-1"
+                />
+                <span className="font-mono text-[10px] text-zinc-600">
+                  {BATTERY_LEVEL_MAX}%
+                </span>
+              </div>
+              <p className="mt-3 text-[11px] leading-5 text-zinc-500">
+                可调范围 {BATTERY_LEVEL_MIN}%–{BATTERY_LEVEL_MAX}
+                %，避开模拟器常见的恒定 100% 或 0% 满放值。
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-white/[0.06] bg-zinc-950/40 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <label
+                  htmlFor="battery-temp-slider"
+                  className="flex items-center gap-2 text-sm font-medium text-zinc-200"
+                >
+                  <Thermometer className="h-4 w-4 text-orange-300" />
+                  电池温度
+                </label>
+                <span className="shrink-0 rounded-md border border-orange-400/25 bg-orange-500/10 px-2 py-0.5 font-mono text-xs text-orange-200">
+                  {formatTemperature(batteryTempTenths)}
+                </span>
+              </div>
+              <input
+                id="battery-temp-slider"
+                type="range"
+                min={BATTERY_TEMP_TENTHS_MIN}
+                max={BATTERY_TEMP_TENTHS_MAX}
+                step={1}
+                value={batteryTempTenths}
+                onChange={(event) =>
+                  setBatteryTempTenths(
+                    clampBatteryTempTenths(Number(event.currentTarget.value)),
+                  )
+                }
+                disabled={busy}
+                aria-label="电池温度滑块（摄氏度）"
+                className="mt-4 h-1.5 w-full cursor-pointer accent-orange-500 disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              <div className="mt-3 flex items-center justify-between gap-3">
+                <span className="font-mono text-[10px] text-zinc-600">
+                  {formatTemperature(BATTERY_TEMP_TENTHS_MIN)}
+                </span>
+                <ProgressBar
+                  value={batteryTempTenths - BATTERY_TEMP_TENTHS_MIN}
+                  max={BATTERY_TEMP_TENTHS_MAX - BATTERY_TEMP_TENTHS_MIN}
+                  colorClass="bg-orange-400"
+                  className="max-w-[180px] flex-1"
+                />
+                <span className="font-mono text-[10px] text-zinc-600">
+                  {formatTemperature(BATTERY_TEMP_TENTHS_MAX)}
+                </span>
+              </div>
+              <p className="mt-3 text-[11px] leading-5 text-zinc-500">
+                可调范围 {formatTemperature(BATTERY_TEMP_TENTHS_MIN)}–
+                {formatTemperature(BATTERY_TEMP_TENTHS_MAX)}，步进 0.1°C；写入值为{" "}
+                <span className="font-mono text-zinc-400">
+                  {batteryTempTenths}
+                </span>{" "}
+                （tempTenths）。
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3 rounded-xl border border-white/[0.07] bg-zinc-950/50 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-emerald-400/20 bg-emerald-500/10 text-emerald-300">
+                {batteryCharging ? (
+                  <Zap className="h-4 w-4" />
+                ) : (
+                  <BatteryCharging className="h-4 w-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-zinc-100">
+                  充电状态：{batteryCharging ? "充电中" : "放电中"}
+                </p>
+                <p className="mt-1 text-[11px] leading-5 text-zinc-500">
+                  开启后以充电状态上报（status=2），关闭后按放电状态上报（status=3）。
+                </p>
+              </div>
+            </div>
+            <Switch
+              checked={batteryCharging}
+              onChange={(next) => setBatteryCharging(next)}
+              disabled={busy}
+              aria-label="切换电池充电状态"
+            />
+          </div>
+
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <p className="min-w-0 text-[11px] leading-5 text-zinc-500">
+              {instance
+                ? instance.status === "running"
+                  ? `当前目标实例：${instance.name}（ADB 127.0.0.1:${instance.adbPort}）`
+                  : `当前实例「${instance.name}」未运行，启动后才能通过 ADB 应用电池仿真。`
+                : "请先在实例管理中创建并启用一个 Android 实例。"}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                onClick={handleRandomBattery}
+                disabled={busy}
+                className="h-9 rounded-lg border border-white/[0.08] bg-white/[0.05] px-3.5 text-zinc-200 hover:bg-white/[0.09]"
+              >
+                <Shuffle className="h-4 w-4" />
+                随机真实波动
+              </Button>
+              <Button
+                onClick={() => void handleApplyBattery()}
+                disabled={!instance || busy || instance.status !== "running"}
+                className="h-9 rounded-lg bg-emerald-600 px-4 text-white shadow-[0_6px_20px_rgba(5,150,105,0.25)] hover:bg-emerald-500"
+              >
+                {batteryApplying ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Zap className="h-4 w-4" />
+                )}
+                {batteryApplying ? "正在应用…" : "应用到运行实例 (ADB)"}
+              </Button>
+            </div>
+          </div>
+          <p className="text-[11px] leading-5 text-zinc-600">
+            「随机真实波动」会在 {BATTERY_LEVEL_MIN}%–{BATTERY_LEVEL_MAX}% 与{" "}
+            {formatTemperature(BATTERY_TEMP_TENTHS_MIN)}–
+            {formatTemperature(BATTERY_TEMP_TENTHS_MAX)}
+            之间生成一组贴近真实手机的读数，便于反复模拟自然波动后再下发。
+          </p>
+        </CardContent>
+      </Card>
+
       <Card className={cn(PANEL_CLASS, "overflow-hidden")}>
         <CardHeader className="border-b border-white/[0.06] p-0">
           <div
@@ -1104,7 +1416,11 @@ export function StealthLabPage(props: {
               <p className="mt-3 text-[11px] leading-5 text-zinc-500">
                 脚本通过 resetprop
                 修正运行时属性，不会伪造硬件级 TEE 证明或绕过 Strong Integrity
-                的硬件凭证校验。
+                的硬件凭证校验。「导出 Magisk 模块包」会生成完整文件：
+                <span className="font-mono text-zinc-400">
+                  {MAGISK_BUNDLE_FILES}
+                </span>
+                。
               </p>
             </div>
           )}

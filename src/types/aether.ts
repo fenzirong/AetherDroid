@@ -161,3 +161,14 @@ export interface ActionResult {
   message: string;
   details: string | null;
 }
+
+export interface ScrcpyLaunchRequest {
+  instanceId: string;
+  packageName: string | null;
+  alwaysOnTop: boolean;
+  borderless: boolean;
+  stayAwake: boolean;
+  maxFps: number | null;
+  bitRate: string | null;
+}
+

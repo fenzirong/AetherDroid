@@ -176,7 +176,7 @@ fn probe_version(binary: &str, args: &[&str]) -> Option<String> {
 
 fn build_tool_status(
     name: &str,
-    binary: &str,
+    _binary: &str,
     version_args: &[&str],
     custom_path: &str,
     exe_name: &str,
