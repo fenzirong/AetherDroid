@@ -1,6 +1,6 @@
 [package]
 name = "aether-droid"
-version = "0.2.0"
+version = "0.3.0"
 description = "基于 Rust 的 Windows 安卓流畅运行与虚拟环境隐匿控制台"
 authors = ["AetherDroid Contributors"]
 edition = "2021"

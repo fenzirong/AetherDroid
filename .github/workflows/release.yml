@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: false
-        default: "v0.1.0"
+        default: "v0.3.0"
 
 permissions:
   contents: write
@@ -83,18 +83,19 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.2.0' }}
-          releaseName: "AetherDroid ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.2.0' }}"
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.3.0' }}
+          releaseName: "AetherDroid ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'v0.3.0' }}"
           releaseBody: |
             ## AetherDroid Windows 安装包
 
             基于 **Rust + Tauri 2** 构建的 Windows 安卓流畅运行与虚拟环境隐匿控制台。
 
-            ### 核心特性
-            - **硬件加速引擎 & 一键组件安装**：基于 QEMU + Windows WHPX 硬件加速，内置 `winget` 一键安装 QEMU / ADB / scrcpy 与 `qemu-img` 一键创建 QCOW2 Android 虚拟磁盘。
-            - **隐匿实验室 v2（Stealth Lab）**：支持 5 款主流旗舰机型 SMBIOS / `build.prop` 指纹模板、Luhn 合法 IMEI / MAC / 序列号随机化、Hypervisor CPUID 隐藏、Verified Boot / 分区指纹深度伪装、实时电池与温度曲线仿真，以及一键导出完整 Magisk 模块包（`module.prop` + `post-fs-data.sh` + `service.sh` + `system.prop` + `qemu-launch.bat`）。
-            - **高阶流畅投屏与开源生态**：支持 `scrcpy` 窗口置顶、无边框、保持唤醒与单应用流畅启动，内置 F-Droid / Aurora Store 开源应用商店直达。
-            - **现代化暗黑桌面 UI**：参考 shadcn/ui + Windows 11 Fluent Dark Studio 规范设计。
+            ### v0.3.0 新增与核心特性
+            - **QCOW2 实例快照管理**：支持基于 `qemu-img snapshot` 一键创建、列表查看、回滚与删除磁盘快照，安全实验 Magisk/Zygisk 模块与指纹配置。
+            - **实例防撞车克隆**：一键克隆实例配置，自动分配全新独立 ADB 端口与合法随机 IMEI / MAC / Serial / Android ID。
+            - **文件传输与一键高清截图**：支持通过 ADB 一键推送电脑文件到安卓 `/sdcard/Download`，并在顶部控制栏提供一键高清截图保存。
+            - **隐匿实验室 v3**：扩充至 8 套真实旗舰机型模板（新增 Pixel 9 Pro / Vivo X100 Ultra / Honor Magic6 Pro），支持隐匿指纹 JSON 导入导出及完整 `post-fs-data.sh` / `system.prop` 在线预览。
+            - **硬件加速引擎 & 高阶投屏**：QEMU + WHPX 硬件加速、`winget` 一键安装开源组件、`scrcpy` 窗口置顶/无边框/保持唤醒与 F-Droid / Aurora Store 开源商店直达。
 
             > 说明：本工具专注于常规虚拟化特征隐匿与兼容性适配，无法承诺绕过依赖真机 TEE 芯片的硬件级 Strong Integrity 校验。
           releaseDraft: false

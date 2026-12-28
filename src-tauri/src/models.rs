@@ -257,3 +257,23 @@ pub struct ScrcpyLaunchRequest {
     pub bit_rate: Option<String>,
 }
 
+/// QCOW2 磁盘快照条目
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub tag: String,
+    pub vm_size: String,
+    pub date: String,
+}
+
+/// 隐匿实验室完整 Magisk 脚本预览
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StealthScriptsPreview {
+    pub service_sh: String,
+    pub post_fs_data_sh: String,
+    pub system_prop: String,
+}
+
+

@@ -1,6 +1,12 @@
-import { Cpu, MemoryStick, Menu } from "lucide-react";
-import type { EnvironmentStatus, HostTelemetry } from "../types/aether";
+import { useEffect, useState } from "react";
+import { Camera, Cpu, Loader2, MemoryStick, Menu } from "lucide-react";
+import type {
+  AndroidInstance,
+  EnvironmentStatus,
+  HostTelemetry,
+} from "../types/aether";
 import { cn, formatMemory, type NavTab } from "../lib/utils";
+import { api, isTauriRuntime, pickFolder } from "../lib/api";
 
 const TAB_META: Record<NavTab, { title: string; subtitle: string }> = {
   dashboard: {
@@ -30,6 +36,8 @@ export interface TopBarProps {
   env: EnvironmentStatus | null;
   telemetry: HostTelemetry | null;
   onMenuClick: () => void;
+  /** 可选：由调用方注入当前实例；缺省时在点击截图时从配置中解析。 */
+  activeInstance?: AndroidInstance | null;
 }
 
 export function TopBar({
@@ -37,6 +45,7 @@ export function TopBar({
   env,
   telemetry,
   onMenuClick,
+  activeInstance = null,
 }: TopBarProps) {
   const meta = TAB_META[activeTab];
   const whpxReady = env?.whpxAvailable === true;
@@ -46,6 +55,65 @@ export function TopBar({
   const memoryTotal =
     telemetry === null ? "--" : formatMemory(telemetry.memoryTotalMb);
   const runningCount = telemetry?.runningInstances ?? 0;
+
+  const [capturing, setCapturing] = useState(false);
+  const [shotStatus, setShotStatus] = useState<{
+    tone: "success" | "error" | "info";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shotStatus) return;
+    const timer = window.setTimeout(() => setShotStatus(null), 4600);
+    return () => window.clearTimeout(timer);
+  }, [shotStatus]);
+
+  const handleCapture = async () => {
+    if (capturing) return;
+    setCapturing(true);
+    setShotStatus(null);
+    try {
+      let target = activeInstance;
+      if (!target) {
+        const config = await api.getAppConfig();
+        target =
+          config.instances.find(
+            (item) => item.id === config.activeInstanceId,
+          ) ?? null;
+      }
+      if (!target) {
+        setShotStatus({
+          tone: "info",
+          text: "请先选择或创建一个 Android 实例",
+        });
+        return;
+      }
+      if (!isTauriRuntime()) {
+        setShotStatus({
+          tone: "info",
+          text: "浏览器预览不支持保存本地截图，请在桌面端使用",
+        });
+        return;
+      }
+      const dir = await pickFolder();
+      if (!dir) return;
+      const result = await api.captureInstanceScreenshot(target.id, dir);
+      setShotStatus({
+        tone: result.ok ? "success" : "error",
+        text: result.message || (result.ok ? "实例截图已保存" : "截图失败"),
+      });
+    } catch (error) {
+      setShotStatus({
+        tone: "error",
+        text:
+          error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "截图失败，请稍后重试",
+      });
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   return (
     <header className="relative z-30 flex h-[72px] shrink-0 items-center gap-3 border-b border-white/[0.06] bg-zinc-950/70 px-4 backdrop-blur-2xl sm:px-6 lg:px-8">
@@ -76,6 +144,40 @@ export function TopBar({
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
+        {/* One-click screenshot */}
+        <button
+          type="button"
+          onClick={() => void handleCapture()}
+          disabled={capturing}
+          aria-label="一键截图"
+          title="选择保存目录并截取当前实例画面"
+          className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-white/[0.07] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/60 disabled:pointer-events-none disabled:opacity-60"
+        >
+          {capturing ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-300" aria-hidden="true" />
+          ) : (
+            <Camera className="h-3.5 w-3.5 text-indigo-300" aria-hidden="true" />
+          )}
+          <span className="hidden sm:inline">一键截图</span>
+        </button>
+        {shotStatus && (
+          <span
+            role={shotStatus.tone === "error" ? "alert" : "status"}
+            title={shotStatus.text}
+            className={cn(
+              "hidden max-w-[200px] truncate rounded-full border px-2 py-1 text-[11px] font-medium md:inline-block",
+              shotStatus.tone === "success" &&
+                "border-emerald-400/20 bg-emerald-400/[0.08] text-emerald-300",
+              shotStatus.tone === "error" &&
+                "border-rose-400/25 bg-rose-500/[0.09] text-rose-300",
+              shotStatus.tone === "info" &&
+                "border-white/10 bg-white/[0.04] text-zinc-300",
+            )}
+          >
+            {shotStatus.text}
+          </span>
+        )}
+
         {/* WHPX readiness */}
         <div
           title={env?.whpxHint ?? "正在检测硬件虚拟化能力"}

@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Check,
   CheckCircle2,
   ChevronRight,
   CircleStop,
+  Copy,
   Cpu,
   Gauge,
+  Info,
   Layers,
   Loader2,
   MonitorPlay,
@@ -15,6 +18,8 @@ import {
   ShieldCheck,
   Smartphone,
   Terminal,
+  TriangleAlert,
+  Upload,
   Usb,
   XCircle,
   Zap,
@@ -28,6 +33,7 @@ import type {
   StealthAuditReport,
 } from "../types/aether";
 import { cn, formatMemory, gradeColor, type NavTab } from "../lib/utils";
+import { api, isTauriRuntime, pickFile } from "../lib/api";
 import {
   Badge,
   Button,
@@ -38,6 +44,9 @@ import {
   CardTitle,
   ProgressBar,
 } from "../components/ui/Primitives";
+
+const WHPX_ENABLE_COMMAND =
+  "Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -NoRestart";
 
 interface DashboardPageProps {
   instance: AndroidInstance | null;
@@ -152,6 +161,12 @@ export function DashboardPage({
   busyAction,
 }: DashboardPageProps) {
   const logRef = useRef<HTMLDivElement | null>(null);
+  const [pushing, setPushing] = useState(false);
+  const [whpxCopied, setWhpxCopied] = useState(false);
+  const [quickStatus, setQuickStatus] = useState<{
+    tone: "success" | "error" | "info";
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     const node = logRef.current;
@@ -159,6 +174,18 @@ export function DashboardPage({
       node.scrollTop = node.scrollHeight;
     }
   }, [logs]);
+
+  useEffect(() => {
+    if (!quickStatus) return;
+    const timer = window.setTimeout(() => setQuickStatus(null), 4800);
+    return () => window.clearTimeout(timer);
+  }, [quickStatus]);
+
+  useEffect(() => {
+    if (!whpxCopied) return;
+    const timer = window.setTimeout(() => setWhpxCopied(false), 2400);
+    return () => window.clearTimeout(timer);
+  }, [whpxCopied]);
 
   const isWorking = busyAction !== null;
   const busyIs = (...keys: string[]) => {
@@ -178,6 +205,84 @@ export function DashboardPage({
     !isWorking;
   const canLaunchScrcpy =
     !!instance && instance.status === "running" && !isWorking;
+  const canPushFile =
+    !!instance && instance.status === "running" && !isWorking && !pushing;
+
+  const handlePushFile = async () => {
+    if (!instance || pushing) return;
+    if (instance.status !== "running") {
+      setQuickStatus({
+        tone: "info",
+        text: "实例尚未运行，请先启动后再推送文件。",
+      });
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setQuickStatus({
+        tone: "info",
+        text: "浏览器预览不支持读取本地文件，请在桌面端使用文件推送。",
+      });
+      return;
+    }
+    setPushing(true);
+    setQuickStatus(null);
+    try {
+      const filePath = await pickFile([
+        { name: "All Files", extensions: ["*"] },
+      ]);
+      if (!filePath) return;
+      const result = await api.pushFileToInstance(instance.id, filePath);
+      setQuickStatus({
+        tone: result.ok ? "success" : "error",
+        text: result.message || (result.ok ? "文件已推送到安卓设备" : "推送文件失败"),
+      });
+    } catch (error) {
+      setQuickStatus({
+        tone: "error",
+        text:
+          error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "推送文件失败，请稍后重试",
+      });
+    } finally {
+      setPushing(false);
+    }
+  };
+
+  const handleCopyWhpxCommand = async () => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(WHPX_ENABLE_COMMAND);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = WHPX_ENABLE_COMMAND;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        const copiedByFallback = document.execCommand("copy");
+        document.body.removeChild(textarea);
+        if (!copiedByFallback) {
+          throw new Error("当前环境不支持写入剪贴板，请手动复制命令");
+        }
+      }
+      setWhpxCopied(true);
+      setQuickStatus({
+        tone: "success",
+        text: "已复制启用 WHPX 命令，请以管理员身份在 PowerShell 中运行并重启电脑。",
+      });
+    } catch (error) {
+      setWhpxCopied(false);
+      setQuickStatus({
+        tone: "error",
+        text:
+          error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "复制命令失败，请手动选择命令文本复制",
+      });
+    }
+  };
 
   const gradeTone = gradeColor(audit?.grade ?? "D");
   const gradeIsCssColor = /^(#|rgba?\(|hsla?\()/.test(gradeTone);
@@ -281,6 +386,45 @@ export function DashboardPage({
           )}
         </div>
       </header>
+
+      {env && !env.whpxAvailable && (
+        <div
+          role="status"
+          className="flex flex-col gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex min-w-0 items-start gap-2.5">
+            <TriangleAlert
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-300"
+              aria-hidden="true"
+            />
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-amber-100">
+                WHPX 硬件加速尚未启用
+              </p>
+              <p className="mt-0.5 text-[11px] leading-5 text-amber-100/70">
+                {env.whpxHint ||
+                  "QEMU 实例将以软件模拟方式运行，性能可能受限。"}
+                以管理员身份打开 PowerShell 并执行下面的命令，随后重启电脑。
+              </p>
+              <code className="mt-1.5 block select-all break-all rounded-md border border-white/[0.06] bg-black/30 px-2 py-1 font-mono text-[11px] text-amber-100/90">
+                {WHPX_ENABLE_COMMAND}
+              </code>
+            </div>
+          </div>
+          <Button
+            variant="outline"
+            onClick={() => void handleCopyWhpxCommand()}
+            className="h-8 shrink-0 self-start rounded-lg border-amber-300/25 bg-amber-400/10 px-3 text-xs text-amber-100 hover:bg-amber-400/20 sm:self-center"
+          >
+            {whpxCopied ? (
+              <Check className="h-3.5 w-3.5 text-emerald-300" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            {whpxCopied ? "已复制命令" : "复制启用 WHPX 命令"}
+          </Button>
+        </div>
+      )}
 
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard
@@ -459,7 +603,8 @@ export function DashboardPage({
       </section>
 
       <Card className="overflow-hidden border-white/[0.07] bg-gradient-to-r from-[#131a2a]/90 via-[#121724]/85 to-[#151426]/85 shadow-[0_12px_36px_rgba(0,0,0,0.25)] backdrop-blur-xl">
-        <CardContent className="flex flex-col gap-4 p-5 xl:flex-row xl:items-center xl:justify-between">
+        <CardContent className="p-5">
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-blue-400/20 bg-blue-500/15 text-blue-300">
               <Rocket className="h-5 w-5" />
@@ -513,6 +658,19 @@ export function DashboardPage({
               scrcpy 投屏
             </Button>
             <Button
+              variant="outline"
+              onClick={() => void handlePushFile()}
+              disabled={!canPushFile}
+              className="h-9 rounded-lg border-white/[0.1] bg-transparent px-4 text-slate-200 hover:bg-white/[0.06]"
+            >
+              {pushing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Upload className="h-4 w-4" />
+              )}
+              推送文件到安卓
+            </Button>
+            <Button
               variant="ghost"
               onClick={() => onNavigate("stealth")}
               className="h-9 rounded-lg px-3 text-blue-300 hover:bg-blue-500/10 hover:text-blue-200"
@@ -522,6 +680,27 @@ export function DashboardPage({
               <ChevronRight className="h-3.5 w-3.5" />
             </Button>
           </div>
+          </div>
+          {quickStatus && (
+            <p
+              role={quickStatus.tone === "error" ? "alert" : "status"}
+              className={cn(
+                "mt-3 flex items-start gap-1.5 break-words text-xs leading-5",
+                quickStatus.tone === "success" && "text-emerald-300",
+                quickStatus.tone === "error" && "text-rose-300",
+                quickStatus.tone === "info" && "text-slate-300",
+              )}
+            >
+              {quickStatus.tone === "success" ? (
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : quickStatus.tone === "error" ? (
+                <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="min-w-0">{quickStatus.text}</span>
+            </p>
+          )}
         </CardContent>
       </Card>
 

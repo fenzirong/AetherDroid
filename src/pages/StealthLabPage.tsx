@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { ChangeEvent } from "react";
 import {
   AlertTriangle,
   BatteryCharging,
@@ -7,6 +8,7 @@ import {
   CheckCircle2,
   Copy,
   Cpu,
+  Download,
   EyeOff,
   FileCode2,
   Fingerprint,
@@ -24,6 +26,7 @@ import {
   Smartphone,
   Terminal,
   Thermometer,
+  Upload,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -34,6 +37,7 @@ import type {
   StealthAuditItem,
   StealthAuditReport,
   StealthConfig,
+  StealthScriptsPreview,
 } from "../types/aether";
 import { cn, gradeColor } from "../lib/utils";
 import { api, pickFolder } from "../lib/api";
@@ -58,7 +62,8 @@ type StealthToggleKey =
   | "enableResetpropScript";
 
 type LabTab = "audit" | "script" | "qemu";
-type CopyTarget = "script" | "qemu";
+type ScriptFileKey = "service" | "post-fs-data" | "system-prop";
+type CopyTarget = "script" | "qemu" | "post-fs-data" | "system-prop";
 
 const PANEL_CLASS =
   "border-white/[0.07] bg-zinc-900/70 shadow-[0_12px_36px_rgba(0,0,0,0.24)] backdrop-blur-xl";
@@ -142,6 +147,61 @@ const TABS: ReadonlyArray<{ key: LabTab; label: string; icon: LucideIcon }> = [
   { key: "script", label: "Resetprop/Magisk 脚本预览", icon: Terminal },
   { key: "qemu", label: "QEMU 隐匿命令行预览", icon: Cpu },
 ];
+
+const SCRIPT_FILES: ReadonlyArray<{
+  key: ScriptFileKey;
+  label: string;
+  fileName: string;
+  hint: string;
+  copyTarget: CopyTarget;
+}> = [
+  {
+    key: "service",
+    label: "service.sh 脚本",
+    fileName: "service.sh",
+    hint: "Resetprop / Magisk",
+    copyTarget: "script",
+  },
+  {
+    key: "post-fs-data",
+    label: "post-fs-data.sh 脚本",
+    fileName: "post-fs-data.sh",
+    hint: "开机早期属性注入",
+    copyTarget: "post-fs-data",
+  },
+  {
+    key: "system-prop",
+    label: "system.prop",
+    fileName: "system.prop",
+    hint: "只读系统属性表",
+    copyTarget: "system-prop",
+  },
+];
+
+const STEALTH_STRING_KEYS = [
+  "profileId",
+  "manufacturer",
+  "brand",
+  "model",
+  "device",
+  "board",
+  "fingerprint",
+  "serialNumber",
+  "imei",
+  "androidId",
+  "macAddress",
+  "biosVendor",
+  "biosVersion",
+] as const;
+
+const STEALTH_BOOLEAN_KEYS = [
+  "hideHypervisorCpuid",
+  "injectSmbios",
+  "maskQemuDevices",
+  "spoofSensorsAndBattery",
+  "disableAdbDebugProps",
+  "enableResetpropScript",
+] as const;
 
 /**
  * 电池仿真的真实手机取值区间：
@@ -227,6 +287,47 @@ function errorText(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function mergeStealthConfig(
+  current: StealthConfig,
+  raw: unknown,
+): { next: StealthConfig; applied: string[]; ignored: string[] } {
+  if (!isRecord(raw) || Array.isArray(raw)) {
+    throw new Error("JSON 根节点必须是一个对象。");
+  }
+  // 兼容直接导出的 StealthConfig 与包裹在 stealth 字段中的对象。
+  const source =
+    isRecord(raw.stealth) && !Array.isArray(raw.stealth) ? raw.stealth : raw;
+
+  const next: StealthConfig = { ...current };
+  const applied: string[] = [];
+  const ignored: string[] = [];
+
+  for (const key of STEALTH_STRING_KEYS) {
+    if (!(key in source)) continue;
+    const value = source[key];
+    const trimmed = typeof value === "string" ? value.trim() : "";
+    if (trimmed) {
+      next[key] = trimmed;
+      applied.push(key);
+    } else {
+      ignored.push(key);
+    }
+  }
+
+  for (const key of STEALTH_BOOLEAN_KEYS) {
+    if (!(key in source)) continue;
+    const value = source[key];
+    if (typeof value === "boolean") {
+      next[key] = value;
+      applied.push(key);
+    } else {
+      ignored.push(key);
+    }
+  }
+
+  return { next, applied, ignored };
+}
+
 function formatCheckedAt(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
@@ -285,14 +386,51 @@ export function StealthLabPage(props: {
   );
   const [batteryCharging, setBatteryCharging] = useState(false);
   const [batteryApplying, setBatteryApplying] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [previewFile, setPreviewFile] = useState<ScriptFileKey>("service");
+  const [scriptsPreview, setScriptsPreview] =
+    useState<StealthScriptsPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const stealthKey = instance
     ? `${instance.id}:${JSON.stringify(instance.stealth)}`
     : "no-instance";
+  const instanceId = instance?.id ?? null;
 
   useEffect(() => {
     setDraft(instance ? { ...instance.stealth } : null);
   }, [stealthKey]);
+
+  useEffect(() => {
+    if (!instanceId) {
+      setScriptsPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    api
+      .getStealthScriptsPreview(instanceId)
+      .then((preview) => {
+        if (!cancelled) setScriptsPreview(preview);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setScriptsPreview(null);
+          setPreviewError(errorText(error, "加载隐身脚本预览失败"));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [instanceId, stealthKey]);
 
   const report =
     instance && audit?.instanceId === instance.id ? audit : null;
@@ -304,6 +442,7 @@ export function StealthLabPage(props: {
     saving ||
     randomizing ||
     batteryApplying ||
+    importing ||
     selectingProfile !== null;
   const safeScore = report
     ? Math.min(100, Math.max(0, Math.round(report.score)))
@@ -483,6 +622,84 @@ export function StealthLabPage(props: {
     });
   };
 
+  const handleExportJson = () => {
+    if (!instance || !draft || busy) return;
+    try {
+      const profileId = draft.profileId || instance.id;
+      const fileName = `aether-stealth-${profileId}.json`;
+      const blob = new Blob([JSON.stringify(draft, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = fileName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onNotify("success", `指纹配置已导出：${fileName}`);
+    } catch (error) {
+      onNotify("error", errorText(error, "导出指纹 JSON 失败"));
+    }
+  };
+
+  const handleImportJson = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0] ?? null;
+    input.value = "";
+    if (!file || !instance || !draft || busy) return;
+
+    const currentInstance = instance;
+    setImporting(true);
+    try {
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        throw new Error("JSON 解析失败，请检查文件格式。");
+      }
+      const { next, applied, ignored } = mergeStealthConfig(
+        currentInstance.stealth,
+        parsed,
+      );
+      if (applied.length === 0) {
+        throw new Error("JSON 中没有可合并的合法 StealthConfig 字段。");
+      }
+
+      const nextInstance: AndroidInstance = {
+        ...currentInstance,
+        stealth: next,
+      };
+      const response = await api.updateInstance(nextInstance);
+      const persisted =
+        extractInstance(response, currentInstance.id) ?? nextInstance;
+      setDraft({ ...persisted.stealth });
+      onInstanceUpdated(persisted);
+
+      const suffix = ignored.length
+        ? `，已忽略 ${ignored.length} 项无效字段`
+        : "";
+      try {
+        const nextReport = await refreshAudit(currentInstance.id);
+        onNotify(
+          "success",
+          `已导入 ${applied.length} 项指纹字段${suffix}，最新体检 ${nextReport.score} 分（${nextReport.grade} 级）`,
+        );
+      } catch (error) {
+        onNotify(
+          "error",
+          `指纹配置已导入并保存${suffix}，但重新体检失败：${errorText(error, "未知错误")}`,
+        );
+      }
+    } catch (error) {
+      onNotify("error", errorText(error, "导入指纹 JSON 失败"));
+    } finally {
+      setImporting(false);
+    }
+  };
+
   const handleRandomBattery = () => {
     if (busy) return;
     setBatteryLevel(
@@ -579,6 +796,14 @@ export function StealthLabPage(props: {
 
   const resetpropScript = report?.resetpropScript ?? "";
   const qemuPreview = report?.qemuCommandPreview ?? "";
+  const scriptContents: Record<ScriptFileKey, string> = {
+    service: resetpropScript,
+    "post-fs-data": scriptsPreview?.postFsDataSh ?? "",
+    "system-prop": scriptsPreview?.systemProp ?? "",
+  };
+  const activeScriptFile =
+    SCRIPT_FILES.find((file) => file.key === previewFile) ?? SCRIPT_FILES[0];
+  const activeScriptContent = scriptContents[previewFile];
 
   return (
     <div className="mx-auto w-full max-w-[1440px] space-y-5 pb-8">
@@ -706,6 +931,35 @@ export function StealthLabPage(props: {
                   )}
                   导出 Magisk 模块包
                 </Button>
+                <Button
+                  variant="outline"
+                  onClick={handleExportJson}
+                  disabled={!hasInstance || !draft || busy}
+                  className="h-9 rounded-lg border-white/[0.1] bg-transparent px-3.5 text-zinc-200 hover:bg-white/[0.06]"
+                >
+                  <Download className="h-4 w-4" />
+                  导出指纹 JSON
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={!hasInstance || !draft || busy}
+                  className="h-9 rounded-lg border-white/[0.1] bg-transparent px-3.5 text-zinc-200 hover:bg-white/[0.06]"
+                >
+                  {importing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
+                  导入指纹 JSON
+                </Button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json"
+                  className="hidden"
+                  onChange={(event) => void handleImportJson(event)}
+                />
               </div>
               <p className="text-[11px] leading-5 text-zinc-500 xl:text-right">
                 Magisk 模块包现导出完整内容：
@@ -1380,37 +1634,80 @@ export function StealthLabPage(props: {
 
           {activeTab === "script" && (
             <div role="tabpanel" className="p-5">
+              <div
+                role="tablist"
+                aria-label="隐身脚本文件"
+                className="mb-3 flex flex-wrap gap-1.5"
+              >
+                {SCRIPT_FILES.map((file) => {
+                  const selected = previewFile === file.key;
+                  return (
+                    <button
+                      key={file.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setPreviewFile(file.key)}
+                      className={cn(
+                        "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 font-mono text-[11px] transition-colors",
+                        selected
+                          ? "border-emerald-400/25 bg-emerald-400/10 text-emerald-200"
+                          : "border-white/[0.06] bg-white/[0.02] text-zinc-500 hover:bg-white/[0.04] hover:text-zinc-300",
+                      )}
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" />
+                      {file.fileName}
+                    </button>
+                  );
+                })}
+              </div>
               <div className="overflow-hidden rounded-xl border border-white/[0.07] bg-[#06090f]">
                 <div className="flex items-center justify-between gap-3 border-b border-white/[0.06] bg-white/[0.025] px-4 py-2.5">
                   <div className="flex min-w-0 items-center gap-2">
                     <Terminal className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
                     <span className="truncate font-mono text-xs text-zinc-300">
-                      service.sh · Resetprop / Magisk
+                      {activeScriptFile.fileName} · {activeScriptFile.hint}
                     </span>
                   </div>
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() =>
-                      handleCopy(resetpropScript, "Resetprop 脚本", "script")
+                      void handleCopy(
+                        activeScriptContent,
+                        activeScriptFile.label,
+                        activeScriptFile.copyTarget,
+                      )
                     }
-                    disabled={!resetpropScript.trim() || busy}
+                    disabled={!activeScriptContent.trim() || busy}
                     className="h-7 shrink-0 rounded-md px-2 text-[11px] text-zinc-300 hover:bg-white/[0.07] hover:text-white"
                   >
-                    {copied === "script" ? (
+                    {copied === activeScriptFile.copyTarget ? (
                       <Check className="h-3.5 w-3.5 text-emerald-300" />
                     ) : (
                       <Copy className="h-3.5 w-3.5" />
                     )}
-                    {copied === "script" ? "已复制" : "复制脚本"}
+                    {copied === activeScriptFile.copyTarget
+                      ? "已复制"
+                      : "复制脚本"}
                   </Button>
                 </div>
-                {resetpropScript.trim() ? (
+                {previewFile !== "service" && previewLoading ? (
+                  <EmptyPreview message="正在加载隐身脚本预览…" />
+                ) : previewFile !== "service" && previewError ? (
+                  <EmptyPreview message={previewError} />
+                ) : activeScriptContent.trim() ? (
                   <pre className="max-h-[420px] overflow-auto whitespace-pre-wrap break-all p-4 font-mono text-[11.5px] leading-6 text-zinc-300">
-                    {resetpropScript}
+                    {activeScriptContent}
                   </pre>
                 ) : (
-                  <EmptyPreview message="完成一次隐匿体检后，将在此生成可复制的 Resetprop 脚本预览。" />
+                  <EmptyPreview
+                    message={
+                      previewFile === "service"
+                        ? "完成一次隐匿体检后，将在此生成可复制的 Resetprop 脚本预览。"
+                        : "当前实例暂未生成该脚本预览，请先保存或刷新实例配置。"
+                    }
+                  />
                 )}
               </div>
               <p className="mt-3 text-[11px] leading-5 text-zinc-500">

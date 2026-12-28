@@ -1,15 +1,19 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   AlertTriangle,
+  Camera,
   Check,
   CheckCircle2,
+  CopyPlus,
   FolderOpen,
   HardDrive,
+  History,
   Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Smartphone,
   Star,
   Trash2,
@@ -22,6 +26,7 @@ import type {
   EngineBackend,
   GpuBackend,
   InstanceStatus,
+  SnapshotInfo,
 } from "../types/aether";
 import { cn, formatMemory } from "../lib/utils";
 import { api, pickFile } from "../lib/api";
@@ -112,6 +117,18 @@ function errorText(err: unknown): string {
   return "操作失败，请稍后重试";
 }
 
+function formatSnapshotDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
 function createDefaultForm(config: AppConfig): InstanceForm {
   return {
     name: "",
@@ -184,6 +201,16 @@ export function InstancesPage(props: {
   const [pendingDelete, setPendingDelete] = useState<AndroidInstance | null>(
     null,
   );
+  const [cloningId, setCloningId] = useState<string | null>(null);
+  const [snapshotTarget, setSnapshotTarget] = useState<AndroidInstance | null>(
+    null,
+  );
+  const [snapshots, setSnapshots] = useState<SnapshotInfo[]>([]);
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshotTag, setSnapshotTag] = useState("");
+  const [snapshotBusy, setSnapshotBusy] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const snapshotReqRef = useRef(0);
 
   const updateField = <K extends keyof InstanceForm>(
     key: K,
@@ -372,6 +399,138 @@ export function InstancesPage(props: {
     }
   };
 
+  const handleClone = async (instance: AndroidInstance) => {
+    if (cloningId !== null) return;
+    setCloningId(instance.id);
+    try {
+      const created = await api.cloneInstance(
+        instance.id,
+        `${instance.name} · 克隆`,
+      );
+      try {
+        await onRefreshConfig();
+      } catch {
+        // 刷新失败不回滚已创建的克隆，下一次轮询会继续同步配置。
+      }
+      onNotify(
+        "success",
+        `已克隆实例「${created.name}」，并生成独立硬件标识`,
+      );
+    } catch (err: unknown) {
+      onNotify("error", errorText(err));
+    } finally {
+      setCloningId(null);
+    }
+  };
+
+  const loadSnapshots = async (instanceId: string): Promise<SnapshotInfo[]> => {
+    const list = await api.listInstanceSnapshots(instanceId);
+    setSnapshots(list);
+    return list;
+  };
+
+  const openSnapshots = async (instance: AndroidInstance) => {
+    snapshotReqRef.current += 1;
+    const token = snapshotReqRef.current;
+    setSnapshotTarget(instance);
+    setSnapshots([]);
+    setSnapshotTag("");
+    setSnapshotError(null);
+    setSnapshotsLoading(true);
+    try {
+      const list = await api.listInstanceSnapshots(instance.id);
+      if (snapshotReqRef.current === token) setSnapshots(list);
+    } catch (err: unknown) {
+      if (snapshotReqRef.current === token) setSnapshotError(errorText(err));
+    } finally {
+      if (snapshotReqRef.current === token) setSnapshotsLoading(false);
+    }
+  };
+
+  const closeSnapshotModal = () => {
+    if (snapshotBusy !== null) return;
+    snapshotReqRef.current += 1;
+    setSnapshotTarget(null);
+    setSnapshotError(null);
+  };
+
+  const handleCreateSnapshot = async () => {
+    if (!snapshotTarget || snapshotBusy !== null) return;
+    const tag = snapshotTag.trim();
+    if (!tag) {
+      setSnapshotError("请输入快照标签。");
+      return;
+    }
+    const instanceId = snapshotTarget.id;
+    setSnapshotBusy("create");
+    setSnapshotError(null);
+    try {
+      const result = await api.createInstanceSnapshot(instanceId, tag);
+      if (!result.ok) throw new Error(result.message || "创建快照失败");
+      await loadSnapshots(instanceId);
+      setSnapshotTag("");
+      onNotify("success", result.message || `快照「${tag}」已创建`);
+    } catch (err: unknown) {
+      const message = errorText(err);
+      setSnapshotError(message);
+      onNotify("error", message);
+    } finally {
+      setSnapshotBusy(null);
+    }
+  };
+
+  const handleRestoreSnapshot = async (snapshot: SnapshotInfo) => {
+    if (!snapshotTarget || snapshotBusy !== null) return;
+    const instanceId = snapshotTarget.id;
+    setSnapshotBusy(`restore:${snapshot.tag}`);
+    setSnapshotError(null);
+    try {
+      const result = await api.restoreInstanceSnapshot(
+        instanceId,
+        snapshot.tag,
+      );
+      if (!result.ok) throw new Error(result.message || "回滚快照失败");
+      await loadSnapshots(instanceId);
+      onNotify(
+        "success",
+        result.message || `已回滚到快照「${snapshot.tag}」`,
+      );
+      try {
+        await onRefreshConfig();
+      } catch {
+        // 配置刷新失败不影响已完成的回滚。
+      }
+    } catch (err: unknown) {
+      const message = errorText(err);
+      setSnapshotError(message);
+      onNotify("error", message);
+    } finally {
+      setSnapshotBusy(null);
+    }
+  };
+
+  const handleDeleteSnapshot = async (snapshot: SnapshotInfo) => {
+    if (!snapshotTarget || snapshotBusy !== null) return;
+    const instanceId = snapshotTarget.id;
+    setSnapshotBusy(`delete:${snapshot.tag}`);
+    setSnapshotError(null);
+    try {
+      const result = await api.deleteInstanceSnapshot(
+        instanceId,
+        snapshot.tag,
+      );
+      if (!result.ok) throw new Error(result.message || "删除快照失败");
+      await loadSnapshots(instanceId);
+      onNotify("success", result.message || `快照「${snapshot.tag}」已删除`);
+    } catch (err: unknown) {
+      const message = errorText(err);
+      setSnapshotError(message);
+      onNotify("error", message);
+    } finally {
+      setSnapshotBusy(null);
+    }
+  };
+
   const handleRefresh = async () => {
     if (refreshing) return;
     setRefreshing(true);
@@ -465,7 +624,8 @@ export function InstancesPage(props: {
             const isActive = config.activeInstanceId === instance.id;
             const activating = activatingId === instance.id;
             const isDeleting = deletingId === instance.id;
-            const cardBusy = activating || isDeleting;
+            const isCloning = cloningId === instance.id;
+            const cardBusy = activating || isDeleting || isCloning;
             const profileName =
               profiles.find((item) => item.id === instance.stealth.profileId)
                 ?.displayName ?? instance.stealth.profileId;
@@ -587,6 +747,28 @@ export function InstancesPage(props: {
                         <Star className="h-3.5 w-3.5" />
                       )}
                       {isActive ? "当前实例" : "设为当前"}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => void handleClone(instance)}
+                      disabled={cardBusy || cloningId !== null}
+                      className="h-8 rounded-lg border-violet-400/20 bg-violet-500/[0.07] px-3 text-xs text-violet-200 hover:bg-violet-500/15 hover:text-violet-100"
+                    >
+                      {isCloning ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CopyPlus className="h-3.5 w-3.5" />
+                      )}
+                      防撞车克隆
+                    </Button>
+                    <Button
+                      variant="outline"
+                      onClick={() => void openSnapshots(instance)}
+                      disabled={cardBusy}
+                      className="h-8 rounded-lg border-white/[0.1] bg-transparent px-3 text-xs text-slate-200 hover:bg-white/[0.06]"
+                    >
+                      <History className="h-3.5 w-3.5" />
+                      快照管理
                     </Button>
                     <Button
                       variant="outline"
@@ -957,6 +1139,142 @@ export function InstancesPage(props: {
               确认删除
             </Button>
           </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={snapshotTarget !== null}
+        onClose={closeSnapshotModal}
+        title="快照管理"
+        description={
+          snapshotTarget
+            ? `管理实例「${snapshotTarget.name}」的 QCOW2 快照，可创建、回滚或删除。`
+            : ""
+        }
+      >
+        <div className="space-y-4">
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleCreateSnapshot();
+            }}
+            className="flex flex-col gap-2 sm:flex-row"
+          >
+            <label className="sr-only" htmlFor="snapshot-tag-input">
+              快照标签
+            </label>
+            <input
+              id="snapshot-tag-input"
+              value={snapshotTag}
+              onChange={(event) => setSnapshotTag(event.target.value)}
+              placeholder="输入快照标签，例如 before-login"
+              maxLength={32}
+              disabled={snapshotBusy !== null}
+              className={cn(inputClass, "font-mono text-xs")}
+            />
+            <Button
+              type="submit"
+              disabled={snapshotBusy !== null || snapshotTag.trim() === ""}
+              className="h-9 shrink-0 rounded-lg bg-blue-600 px-4 text-white shadow-[0_6px_20px_rgba(37,99,235,0.28)] hover:bg-blue-500"
+            >
+              {snapshotBusy === "create" ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Camera className="h-4 w-4" />
+              )}
+              创建快照
+            </Button>
+          </form>
+
+          {snapshotError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-500/[0.07] px-3 py-2.5 text-xs leading-5 text-rose-200"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+              <span className="min-w-0 break-words">{snapshotError}</span>
+            </div>
+          )}
+
+          <div className="overflow-hidden rounded-xl border border-white/[0.07] bg-zinc-950/40">
+            {snapshotsLoading ? (
+              <div className="flex min-h-[160px] items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="h-4 w-4 animate-spin text-blue-300" />
+                正在读取 QCOW2 快照列表…
+              </div>
+            ) : snapshots.length === 0 ? (
+              <div className="flex min-h-[160px] flex-col items-center justify-center gap-2 p-6 text-center">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/[0.06] bg-white/[0.025]">
+                  <History className="h-4 w-4 text-slate-600" />
+                </div>
+                <p className="text-xs text-slate-400">该实例暂无快照</p>
+                <p className="text-[11px] leading-5 text-slate-600">
+                  在磁盘状态干净时创建快照，便于后续一键回滚。
+                </p>
+              </div>
+            ) : (
+              <ul className="divide-y divide-white/[0.05]">
+                {snapshots.map((snapshot) => {
+                  const restoring = snapshotBusy === `restore:${snapshot.tag}`;
+                  const removing = snapshotBusy === `delete:${snapshot.tag}`;
+                  const rowBusy = snapshotBusy !== null;
+                  return (
+                    <li
+                      key={snapshot.id || snapshot.tag}
+                      className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.07] bg-white/[0.03] text-slate-400">
+                          <History className="h-3.5 w-3.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="truncate font-mono text-xs text-slate-100">
+                            {snapshot.tag}
+                          </p>
+                          <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                            {formatSnapshotDate(snapshot.date)} ·{" "}
+                            {snapshot.vmSize || "--"}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          variant="outline"
+                          onClick={() => void handleRestoreSnapshot(snapshot)}
+                          disabled={rowBusy}
+                          className="h-8 rounded-lg border-white/[0.1] bg-transparent px-3 text-xs text-slate-200 hover:bg-white/[0.06]"
+                        >
+                          {restoring ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RotateCcw className="h-3.5 w-3.5" />
+                          )}
+                          回滚
+                        </Button>
+                        <Button
+                          variant="outline"
+                          onClick={() => void handleDeleteSnapshot(snapshot)}
+                          disabled={rowBusy}
+                          className="h-8 rounded-lg border-rose-400/15 bg-transparent px-3 text-xs text-rose-300 hover:bg-rose-500/10 hover:text-rose-200"
+                        >
+                          {removing ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3.5 w-3.5" />
+                          )}
+                          删除
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          <p className="text-[11px] leading-5 text-slate-500">
+            快照保存在实例的 QCOW2 磁盘中；回滚前请先停止正在运行的实例。
+          </p>
         </div>
       </Modal>
     </div>

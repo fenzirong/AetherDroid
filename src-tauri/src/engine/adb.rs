@@ -23,6 +23,8 @@ const ADB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ADB_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 const ADB_UNINSTALL_TIMEOUT: Duration = Duration::from_secs(30);
 const ADB_PROP_TIMEOUT: Duration = Duration::from_secs(8);
+const ADB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
+const ADB_SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const STEALTH_PROP_KEYS: &[&str] = &[
     "ro.kernel.qemu",
@@ -70,6 +72,12 @@ struct CommandOutput {
     stderr: String,
 }
 
+struct RawCommandOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 impl CommandOutput {
     fn combined(&self) -> String {
         let stdout = self.stdout.trim();
@@ -84,11 +92,11 @@ impl CommandOutput {
 }
 
 /// 运行外部命令，异步读取 stdout/stderr 并支持超时终止，避免阻塞或管道死锁。
-fn run_command<S: AsRef<OsStr>>(
+fn run_command_raw<S: AsRef<OsStr>>(
     program: &str,
     args: &[S],
     timeout: Duration,
-) -> Result<CommandOutput, String> {
+) -> Result<RawCommandOutput, String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -149,17 +157,28 @@ fn run_command<S: AsRef<OsStr>>(
     let _ = child.wait();
     let stdout = stdout_handle
         .and_then(|handle| handle.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     let stderr = stderr_handle
         .and_then(|handle| handle.join().ok())
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
 
-    Ok(CommandOutput {
+    Ok(RawCommandOutput {
         success: status.success(),
         stdout,
         stderr,
+    })
+}
+
+fn run_command<S: AsRef<OsStr>>(
+    program: &str,
+    args: &[S],
+    timeout: Duration,
+) -> Result<CommandOutput, String> {
+    let output = run_command_raw(program, args, timeout)?;
+    Ok(CommandOutput {
+        success: output.success,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
 
@@ -395,6 +414,131 @@ pub fn install_apk(adb_bin: &str, port: u16, apk_path: &str) -> Result<String, S
             }
         ))
     }
+}
+
+/// 通过 ADB 将宿主机上的单个文件推送到设备指定目录。
+pub fn push_file_to_device(
+    adb_bin: &str,
+    port: u16,
+    local_path: &str,
+    remote_dir: &str,
+) -> Result<String, String> {
+    let local_path = local_path.trim();
+    if local_path.is_empty() {
+        return Err("待推送文件路径为空，请先选择要推送的文件。".to_string());
+    }
+    if !Path::new(local_path).is_file() {
+        return Err(format!(
+            "待推送文件不存在或不是普通文件：{}。请检查文件路径后重试。",
+            local_path
+        ));
+    }
+
+    let remote_dir = remote_dir.trim();
+    if remote_dir.is_empty() {
+        return Err("设备目标目录为空，请先指定推送目录。".to_string());
+    }
+
+    let serial = serial_for(port);
+    let output = run_adb(
+        adb_bin,
+        &["-s", serial.as_str(), "push", local_path, remote_dir],
+        ADB_TRANSFER_TIMEOUT,
+    )?;
+    let text = output.combined();
+
+    if output.success {
+        Ok(format!(
+            "文件已推送到设备 {}：{} -> {}{}",
+            serial,
+            local_path,
+            remote_dir,
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", text)
+            }
+        ))
+    } else {
+        Err(format!(
+            "推送文件到设备 {} 失败：{}",
+            serial,
+            if text.is_empty() {
+                "adb push 未返回结果".to_string()
+            } else {
+                text
+            }
+        ))
+    }
+}
+
+/// 通过 `adb exec-out screencap -p` 捕获设备屏幕并保存为 PNG 文件。
+pub fn capture_screenshot(
+    adb_bin: &str,
+    port: u16,
+    target_dir: &str,
+) -> Result<String, String> {
+    let target_dir = target_dir.trim();
+    if target_dir.is_empty() {
+        return Err("截图保存目录为空，请先选择要保存截图的目录。".to_string());
+    }
+
+    fs::create_dir_all(target_dir).map_err(|error| {
+        format!(
+            "创建截图保存目录失败（{}）：{}",
+            target_dir, error
+        )
+    })?;
+
+    let adb = resolve_adb(adb_bin)?;
+    let serial = serial_for(port);
+    let output = run_command_raw(
+        &adb,
+        &["-s", serial.as_str(), "exec-out", "screencap", "-p"],
+        ADB_SCREENSHOT_TIMEOUT,
+    )?;
+
+    if !output.success {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+            (false, _) => stderr.trim().to_string(),
+            (true, false) => stdout.trim().to_string(),
+            (true, true) => "adb exec-out screencap 未返回结果".to_string(),
+        };
+        return Err(format!("捕获设备 {} 截图失败：{}", serial, detail));
+    }
+
+    if output.stdout.is_empty()
+        || !output.stdout.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+    {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let suffix = if stderr.trim().is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", stderr.trim())
+        };
+        return Err(format!(
+            "捕获设备 {} 截图失败：返回数据不是有效的 PNG 图像{}",
+            serial, suffix
+        ));
+    }
+
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let saved_path = Path::new(target_dir).join(format!(
+        "aether-screenshot-{}.png",
+        timestamp
+    ));
+    fs::write(&saved_path, &output.stdout).map_err(|error| {
+        format!(
+            "保存设备 {} 的截图失败（{}）：{}",
+            serial,
+            saved_path.display(),
+            error
+        )
+    })?;
+
+    Ok(saved_path.to_string_lossy().into_owned())
 }
 
 /// 通过 ADB 卸载指定包名的应用。

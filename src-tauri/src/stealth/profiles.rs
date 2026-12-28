@@ -23,7 +23,7 @@ const SERIAL_PLACEHOLDER_MARKERS: &[&str] = &[
     "00000000",
 ];
 
-/// 内部构造宏，避免五个模板字面量中重复的字段名。
+/// 内部构造宏，避免八个模板字面量中重复的字段名。
 macro_rules! template {
     (
         id: $id:expr, display_name: $display_name:expr, android_version: $android_version:expr,
@@ -129,6 +129,51 @@ pub fn list_templates() -> Vec<DeviceProfileTemplate> {
             bios_version: "14/UKQ1.231003.002",
             tac_prefix: "35256007",
             oui_prefix: "2C:FD:A1"
+        },
+        template! {
+            id: "pixel_9_pro",
+            display_name: "Google Pixel 9 Pro",
+            android_version: "Android 15",
+            manufacturer: "Google",
+            brand: "google",
+            model: "Pixel 9 Pro",
+            device: "caiman",
+            board: "caiman",
+            fingerprint: "google/caiman/caiman:15/AP3A.241105.007/12072557:user/release-keys",
+            bios_vendor: "Google",
+            bios_version: "15/AP3A.241105.007",
+            tac_prefix: "35884009",
+            oui_prefix: "3C:28:6D"
+        },
+        template! {
+            id: "vivo_x100_ultra",
+            display_name: "vivo X100 Ultra",
+            android_version: "Android 14",
+            manufacturer: "vivo",
+            brand: "vivo",
+            model: "V2366GA",
+            device: "PD2366",
+            board: "pineapple",
+            fingerprint: "vivo/V2366GA/PD2366:14/UP1A.231005.007/compiler260313233035:user/release-keys",
+            bios_vendor: "vivo",
+            bios_version: "14/UP1A.231005.007",
+            tac_prefix: "86408906",
+            oui_prefix: "F0:5C:77"
+        },
+        template! {
+            id: "honor_magic6_pro",
+            display_name: "HONOR Magic6 Pro",
+            android_version: "Android 14",
+            manufacturer: "HONOR",
+            brand: "HONOR",
+            model: "BVL-AN16",
+            device: "HNBVL",
+            board: "pineapple",
+            fingerprint: "HONOR/BVL-AN16/HNBVL:14/HONORBVL-AN16/8.0.0.156:user/release-keys",
+            bios_vendor: "HONOR",
+            bios_version: "14/HONORBVL-AN16",
+            tac_prefix: "86421606",
+            oui_prefix: "C0:84:7A"
         },
     ]
 }
@@ -285,7 +330,7 @@ fn generate_serial(template: &DeviceProfileTemplate, rng: &mut impl Rng) -> Stri
             format!("{}{}", first, random_alnum(rng, 13))
         }
         // Google Pixel：14 位字母数字
-        "pixel_8_pro" => format!("2A{}", random_alnum(rng, 12)),
+        "pixel_8_pro" | "pixel_9_pro" => format!("2A{}", random_alnum(rng, 12)),
         // Xiaomi / OnePlus：12 位字母数字
         "xiaomi_14_pro" | "oneplus_12" => random_alnum(rng, 12),
         _ => random_alnum(rng, 13),
@@ -505,7 +550,7 @@ mod tests {
     #[test]
     fn templates_include_required_flagships() {
         let templates = list_templates();
-        assert!(templates.len() >= 5);
+        assert_eq!(templates.len(), 8);
         let ids: Vec<&str> = templates.iter().map(|t| t.id.as_str()).collect();
         for required in [
             "pixel_8_pro",
@@ -513,6 +558,9 @@ mod tests {
             "xiaomi_14_pro",
             "oneplus_12",
             "rog_phone_8",
+            "pixel_9_pro",
+            "vivo_x100_ultra",
+            "honor_magic6_pro",
         ] {
             assert!(ids.contains(&required), "缺少模板 {required}");
         }
@@ -522,7 +570,12 @@ mod tests {
 
         for t in &templates {
             assert!(!t.display_name.is_empty());
-            assert!(t.android_version.contains("Android 14"));
+            assert!(
+                t.android_version.contains("Android 14") || t.android_version.contains("Android 15"),
+                "{} Android 版本异常: {}",
+                t.id,
+                t.android_version
+            );
             assert!(!t.manufacturer.is_empty());
             assert!(!t.brand.is_empty());
             assert!(!t.model.is_empty());
@@ -549,6 +602,48 @@ mod tests {
             assert_eq!(head[2], t.device, "{} fingerprint 设备代号不一致", t.id);
             assert!(t.fingerprint.ends_with(":user/release-keys"), "{}", t.id);
         }
+    }
+
+    #[test]
+    fn v030_flagship_templates_match_spec() {
+        let pixel = find_template("pixel_9_pro").expect("pixel_9_pro 应存在");
+        assert_eq!(pixel.display_name, "Google Pixel 9 Pro");
+        assert_eq!(pixel.android_version, "Android 15");
+        assert_eq!(pixel.manufacturer, "Google");
+        assert_eq!(pixel.brand, "google");
+        assert_eq!(pixel.model, "Pixel 9 Pro");
+        assert_eq!(pixel.device, "caiman");
+        assert_eq!(pixel.board, "caiman");
+
+        let vivo = find_template("vivo_x100_ultra").expect("vivo_x100_ultra 应存在");
+        assert_eq!(vivo.display_name, "vivo X100 Ultra");
+        assert_eq!(vivo.android_version, "Android 14");
+        assert_eq!(vivo.manufacturer, "vivo");
+        assert_eq!(vivo.brand, "vivo");
+        assert_eq!(vivo.model, "V2366GA");
+        assert_eq!(vivo.device, "PD2366");
+        assert_eq!(vivo.board, "pineapple");
+
+        let honor = find_template("honor_magic6_pro").expect("honor_magic6_pro 应存在");
+        assert_eq!(honor.display_name, "HONOR Magic6 Pro");
+        assert_eq!(honor.android_version, "Android 14");
+        assert_eq!(honor.manufacturer, "HONOR");
+        assert_eq!(honor.brand, "HONOR");
+        assert_eq!(honor.model, "BVL-AN16");
+        assert_eq!(honor.device, "HNBVL");
+        assert_eq!(honor.board, "pineapple");
+
+        // 新增模板生成的配置也应完整可用
+        for id in ["pixel_9_pro", "vivo_x100_ultra", "honor_magic6_pro"] {
+            let cfg = generate_stealth_config(id);
+            assert_eq!(cfg.profile_id, id);
+            assert_valid_imei(&cfg.imei, None);
+            assert_valid_mac(&cfg.mac_address, None);
+            assert!(is_plausible_serial(&cfg.serial_number));
+        }
+        let pixel_cfg = generate_stealth_config("pixel_9_pro");
+        assert!(pixel_cfg.serial_number.starts_with("2A"));
+        assert_eq!(pixel_cfg.serial_number.len(), 14);
     }
 
     #[test]

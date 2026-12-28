@@ -172,3 +172,17 @@ export interface ScrcpyLaunchRequest {
   bitRate: string | null;
 }
 
+export interface SnapshotInfo {
+  id: string;
+  tag: string;
+  vmSize: string;
+  date: string;
+}
+
+export interface StealthScriptsPreview {
+  serviceSh: string;
+  postFsDataSh: string;
+  systemProp: string;
+}
+
+

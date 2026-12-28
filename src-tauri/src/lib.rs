@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use tauri::State;
 
-use crate::engine::adb;
+use crate::engine::{adb, snapshot};
 use crate::engine::detector::{
     self, resolve_binary, ADB_COMMON_PATHS, ADB_EXE, QEMU_COMMON_PATHS, QEMU_EXE, SCRCPY_COMMON_PATHS,
     SCRCPY_EXE,
@@ -20,7 +20,8 @@ use crate::engine::telemetry::TelemetryCollector;
 use crate::models::{
     ActionResult, AndroidAppInfo, AndroidInstance, AppConfig, CreateInstanceRequest,
     DeviceProfileTemplate, EngineBackend, EnvironmentStatus, HostTelemetry, InstanceStatus,
-    RuntimeSettings, ScrcpyLaunchRequest, StealthAuditReport,
+    RuntimeSettings, ScrcpyLaunchRequest, SnapshotInfo, StealthAuditReport,
+    StealthScriptsPreview,
 };
 
 /// 全局应用状态：持久化配置、QEMU 进程表与宿主机遥测采集器。
@@ -121,6 +122,15 @@ fn allocate_adb_port(instances: &[AndroidInstance]) -> u16 {
 
 fn resolve_qemu_path(settings: &RuntimeSettings) -> Option<String> {
     resolve_binary(&settings.qemu_path, QEMU_EXE, QEMU_COMMON_PATHS)
+}
+
+fn resolve_qemu_hint(settings: &RuntimeSettings) -> String {
+    resolve_qemu_path(settings)
+        .or_else(|| {
+            let configured = settings.qemu_path.trim();
+            (!configured.is_empty()).then(|| configured.to_string())
+        })
+        .unwrap_or_else(|| QEMU_EXE.to_string())
 }
 
 fn resolve_adb_path(settings: &RuntimeSettings) -> Option<String> {
@@ -979,6 +989,200 @@ fn get_instance_logs(state: State<'_, AppState>, instance_id: String) -> Vec<Str
     state.processes.get_logs(&instance_id)
 }
 
+#[tauri::command]
+fn clone_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+    new_name: String,
+) -> Result<AndroidInstance, String> {
+    let trimmed_name = new_name.trim();
+    if trimmed_name.is_empty() {
+        return Err("实例名称不能为空，请输入一个便于识别的名称。".to_string());
+    }
+
+    let mut guard = lock_config(state.inner());
+    let mut next = guard.clone();
+    let source_index = find_instance_index(&next, &instance_id)?;
+    let mut cloned = next.instances[source_index].clone();
+
+    validate_instance_values(
+        trimmed_name,
+        cloned.cpu_cores,
+        cloned.memory_mb,
+        cloned.width,
+        cloned.height,
+        cloned.dpi,
+        cloned.fps,
+    )?;
+
+    cloned.id = format!("inst-{}", uuid::Uuid::new_v4());
+    cloned.name = trimmed_name.to_string();
+    cloned.adb_port = allocate_adb_port(&next.instances);
+    cloned.status = InstanceStatus::Stopped;
+    cloned.pid = None;
+    cloned.last_started_at = None;
+    crate::stealth::profiles::randomize_identifiers(&mut cloned.stealth);
+
+    next.instances.push(cloned.clone());
+    commit_config(&mut guard, next)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn list_instance_snapshots(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<Vec<SnapshotInfo>, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let qemu_bin_hint = resolve_qemu_hint(&settings);
+    snapshot::list_snapshots(&qemu_bin_hint, &instance.image_path)
+}
+
+#[tauri::command]
+fn create_instance_snapshot(
+    state: State<'_, AppState>,
+    instance_id: String,
+    tag: String,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let qemu_bin_hint = resolve_qemu_hint(&settings);
+    snapshot::create_snapshot(&qemu_bin_hint, &instance.image_path, &tag)
+}
+
+#[tauri::command]
+fn restore_instance_snapshot(
+    state: State<'_, AppState>,
+    instance_id: String,
+    tag: String,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+
+    if matches!(
+        &instance.status,
+        InstanceStatus::Running | InstanceStatus::Starting
+    ) || state.processes.is_running(&instance.id)
+    {
+        return Err(format!(
+            "实例“{}”当前正在运行，无法恢复快照。请先停止实例后再重试。",
+            instance.name
+        ));
+    }
+
+    let qemu_bin_hint = resolve_qemu_hint(&settings);
+    snapshot::restore_snapshot(&qemu_bin_hint, &instance.image_path, &tag)
+}
+
+#[tauri::command]
+fn delete_instance_snapshot(
+    state: State<'_, AppState>,
+    instance_id: String,
+    tag: String,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let qemu_bin_hint = resolve_qemu_hint(&settings);
+    snapshot::delete_snapshot(&qemu_bin_hint, &instance.image_path, &tag)
+}
+
+#[tauri::command]
+fn push_file_to_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+    local_path: String,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let adb_bin = require_adb_path(&settings)?;
+    adb::connect_adb(&adb_bin, instance.adb_port)?;
+    let output = adb::push_file_to_device(
+        &adb_bin,
+        instance.adb_port,
+        &local_path,
+        "/sdcard/Download/",
+    )?;
+    state.processes.append_log(
+        &instance.id,
+        format!(
+            "[aetherdroid] 已推送文件到 /sdcard/Download/：{}",
+            local_path.trim()
+        ),
+    );
+
+    Ok(ActionResult {
+        ok: true,
+        message: format!(
+            "文件已推送到实例“{}”的 /sdcard/Download/ 目录",
+            instance.name
+        ),
+        details: Some(output),
+    })
+}
+
+#[tauri::command]
+fn capture_instance_screenshot(
+    state: State<'_, AppState>,
+    instance_id: String,
+    target_dir: String,
+) -> Result<ActionResult, String> {
+    let (instance, settings) = {
+        let guard = lock_config(state.inner());
+        let instance = find_instance(&guard, &instance_id)?;
+        (instance, guard.settings.clone())
+    };
+    let adb_bin = require_adb_path(&settings)?;
+    adb::connect_adb(&adb_bin, instance.adb_port)?;
+    let saved_path = adb::capture_screenshot(&adb_bin, instance.adb_port, &target_dir)?;
+    state.processes.append_log(
+        &instance.id,
+        format!("[aetherdroid] 截图已保存：{}", saved_path),
+    );
+
+    Ok(ActionResult {
+        ok: true,
+        message: format!("实例“{}”的截图已保存：{}", instance.name, saved_path),
+        details: Some(saved_path),
+    })
+}
+
+#[tauri::command]
+fn get_stealth_scripts_preview(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<StealthScriptsPreview, String> {
+    let instance = {
+        let guard = lock_config(state.inner());
+        find_instance(&guard, &instance_id)?
+    };
+    let service_sh = crate::stealth::audit::generate_resetprop_script(&instance.stealth);
+    let post_fs_data_sh =
+        crate::stealth::audit::generate_post_fs_data_script(&instance.stealth);
+    let system_prop = crate::stealth::audit::generate_system_prop(&instance.stealth);
+
+    Ok(StealthScriptsPreview {
+        service_sh,
+        post_fs_data_sh,
+        system_prop,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1009,7 +1213,15 @@ pub fn run() {
             create_qcow2_disk,
             simulate_realistic_battery,
             launch_scrcpy_advanced,
-            get_instance_logs
+            get_instance_logs,
+            clone_instance,
+            list_instance_snapshots,
+            create_instance_snapshot,
+            restore_instance_snapshot,
+            delete_instance_snapshot,
+            push_file_to_instance,
+            capture_instance_screenshot,
+            get_stealth_scripts_preview
         ])
         .run(tauri::generate_context!())
         .expect("error while running AetherDroid");

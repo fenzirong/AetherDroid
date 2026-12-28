@@ -10,9 +10,11 @@ import type {
   HostTelemetry,
   RuntimeSettings,
   ScrcpyLaunchRequest,
+  SnapshotInfo,
   StealthAuditItem,
   StealthAuditReport,
   StealthConfig,
+  StealthScriptsPreview,
 } from "../types/aether";
 
 /**
@@ -409,6 +411,7 @@ interface MockStore {
   activeInstanceId: string | null;
   apps: Map<string, AndroidAppInfo[]>;
   logs: Map<string, string[]>;
+  snapshots: Map<string, SnapshotInfo[]>;
   sequence: number;
 }
 
@@ -483,6 +486,23 @@ function createMockStore(): MockStore {
     `[${new Date(now - 94 * 60 * 1000).toISOString()}] [INFO] 实例已停止，ADB 端口 5557 已释放`,
   ]);
 
+  const snapshots = new Map<string, SnapshotInfo[]>();
+  snapshots.set(running.id, [
+    {
+      id: `${running.id}-clean-boot`,
+      tag: "clean-boot",
+      vmSize: "4.1 GiB",
+      date: new Date(now - 3 * 60 * 60 * 1000).toISOString(),
+    },
+    {
+      id: `${running.id}-before-gapps`,
+      tag: "before-gapps",
+      vmSize: "3.8 GiB",
+      date: new Date(now - 26 * 60 * 60 * 1000).toISOString(),
+    },
+  ]);
+  snapshots.set(stopped.id, []);
+
   return {
     settings,
     instances: [running, stopped],
@@ -492,6 +512,7 @@ function createMockStore(): MockStore {
       [stopped.id, seedApps(2)],
     ]),
     logs,
+    snapshots,
     sequence: 2,
   };
 }
@@ -684,6 +705,7 @@ async function mockDeleteInstance(instanceId: string): Promise<AppConfig> {
   store.instances.splice(index, 1);
   store.apps.delete(instanceId);
   store.logs.delete(instanceId);
+  store.snapshots.delete(instanceId);
   if (store.activeInstanceId === instanceId) {
     store.activeInstanceId = store.instances[0]?.id ?? null;
   }
@@ -1594,6 +1616,312 @@ async function mockLaunchScrcpyAdvanced(
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
+ * 浏览器预览 mock：v0.3.0 实例克隆、QCOW2 快照、文件推送与隐身脚本预览
+ * ──────────────────────────────────────────────────────────────────────── */
+
+const SNAPSHOT_TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const MOCK_SERIAL_ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+function regenerateStealthIdentifiers(stealth: StealthConfig): StealthConfig {
+  const profile = MOCK_PROFILES.find((item) => item.id === stealth.profileId);
+  const tacPrefix = profile?.tacPrefix ?? stealth.imei.slice(0, 8);
+  const ouiPrefix = profile?.ouiPrefix ?? stealth.macAddress.slice(0, 8);
+  return {
+    ...stealth,
+    serialNumber: `AER${randomFromAlphabet(11, MOCK_SERIAL_ALPHABET)}`,
+    imei: generateImei(tacPrefix),
+    androidId: randomHex(16),
+    macAddress: generateMacAddress(ouiPrefix),
+  };
+}
+
+async function mockCloneInstance(
+  instanceId: string,
+  newName: string,
+): Promise<AndroidInstance> {
+  await wait(220, 360);
+  const source = requireInstance(instanceId);
+  const name = newName.trim();
+  if (!name) throw new Error("请输入克隆实例的名称。");
+  if (name.length > 48) {
+    throw new Error("克隆实例名称不能超过 48 个字符，请缩短原名称后重试。");
+  }
+  if (store.instances.some((item) => item.name === name)) {
+    throw new Error("已存在同名实例，请更换克隆名称。");
+  }
+
+  store.sequence += 1;
+  const id = `inst-${String(store.sequence).padStart(2, "0")}`;
+  const instance: AndroidInstance = {
+    ...clone(source),
+    id,
+    name,
+    status: "stopped",
+    pid: null,
+    lastStartedAt: null,
+    adbPort: allocateAdbPort(),
+    stealth: regenerateStealthIdentifiers(source.stealth),
+  };
+
+  store.instances.push(instance);
+  store.apps.set(id, clone(store.apps.get(instanceId) ?? seedApps(store.sequence)));
+  store.snapshots.set(id, []);
+  store.logs.set(id, [
+    `[${new Date().toISOString()}] [INFO] 已从实例 "${source.name}" 克隆为 "${name}"，并重新生成序列号、IMEI、Android ID 与 MAC`,
+  ]);
+  appendLog(instanceId, "INFO", `已创建防撞车克隆实例 "${name}"（${id}）`);
+  return clone(instance);
+}
+
+async function mockListInstanceSnapshots(
+  instanceId: string,
+): Promise<SnapshotInfo[]> {
+  await wait(60, 120);
+  requireInstance(instanceId);
+  return clone(store.snapshots.get(instanceId) ?? []);
+}
+
+function findSnapshot(
+  instanceId: string,
+  tag: string,
+): { list: SnapshotInfo[]; index: number; snapshot: SnapshotInfo } | null {
+  const list = store.snapshots.get(instanceId) ?? [];
+  const index = list.findIndex((item) => item.tag === tag);
+  if (index < 0) return null;
+  const snapshot = list[index];
+  if (!snapshot) return null;
+  return { list, index, snapshot };
+}
+
+async function mockCreateInstanceSnapshot(
+  instanceId: string,
+  tag: string,
+): Promise<ActionResult> {
+  await wait(280, 420);
+  const instance = requireInstance(instanceId);
+  const normalized = tag.trim();
+  if (!SNAPSHOT_TAG_PATTERN.test(normalized)) {
+    return {
+      ok: false,
+      message:
+        "快照标签仅支持字母、数字、点、下划线和连字符，且需以字母或数字开头（1–32 个字符）。",
+      details: null,
+    };
+  }
+  const list = store.snapshots.get(instanceId) ?? [];
+  if (list.some((item) => item.tag.toLowerCase() === normalized.toLowerCase())) {
+    return {
+      ok: false,
+      message: `快照「${normalized}」已存在，请更换标签。`,
+      details: null,
+    };
+  }
+  if (instance.status === "starting") {
+    return {
+      ok: false,
+      message: "实例正在启动中，请稍后再创建快照。",
+      details: null,
+    };
+  }
+
+  const snapshot: SnapshotInfo = {
+    id: `${instanceId}-${normalized}`,
+    tag: normalized,
+    vmSize: `${(2.8 + randomInt(24) / 10).toFixed(1)} GiB`,
+    date: new Date().toISOString(),
+  };
+  list.unshift(snapshot);
+  store.snapshots.set(instanceId, list);
+  appendLog(
+    instanceId,
+    "SUCCESS",
+    `已创建 QCOW2 快照「${normalized}」（${snapshot.vmSize}）`,
+  );
+  return {
+    ok: true,
+    message: `快照「${normalized}」已创建`,
+    details: `qemu-img snapshot -c ${normalized} · ${snapshot.vmSize}`,
+  };
+}
+
+async function mockRestoreInstanceSnapshot(
+  instanceId: string,
+  tag: string,
+): Promise<ActionResult> {
+  await wait(420, 680);
+  const instance = requireInstance(instanceId);
+  const found = findSnapshot(instanceId, tag);
+  if (!found) {
+    return { ok: false, message: `未找到快照「${tag}」。`, details: null };
+  }
+  if (instance.status !== "stopped" && instance.status !== "error") {
+    return {
+      ok: false,
+      message: "实例正在运行或启动中，请先停止实例后再回滚快照。",
+      details: null,
+    };
+  }
+  appendLog(
+    instanceId,
+    "SUCCESS",
+    `QCOW2 磁盘已回滚到快照「${tag}」（${found.snapshot.vmSize}）`,
+  );
+  return {
+    ok: true,
+    message: `已回滚到快照「${tag}」`,
+    details: `qemu-img snapshot -a ${tag} · 磁盘状态已恢复`,
+  };
+}
+
+async function mockDeleteInstanceSnapshot(
+  instanceId: string,
+  tag: string,
+): Promise<ActionResult> {
+  await wait(180, 300);
+  requireInstance(instanceId);
+  const found = findSnapshot(instanceId, tag);
+  if (!found) {
+    return { ok: false, message: `未找到快照「${tag}」。`, details: null };
+  }
+  found.list.splice(found.index, 1);
+  store.snapshots.set(instanceId, found.list);
+  appendLog(instanceId, "INFO", `已删除 QCOW2 快照「${tag}」`);
+  return {
+    ok: true,
+    message: `快照「${tag}」已删除`,
+    details: `qemu-img snapshot -d ${tag}`,
+  };
+}
+
+async function mockPushFileToInstance(
+  instanceId: string,
+  localPath: string,
+): Promise<ActionResult> {
+  await wait(240, 420);
+  const instance = requireInstance(instanceId);
+  const source = localPath.trim();
+  if (!source) {
+    return { ok: false, message: "请先选择要推送的本地文件。", details: null };
+  }
+  if (instance.status !== "running") {
+    appendLog(instanceId, "WARN", "ADB 文件推送被拒绝：实例尚未运行");
+    return {
+      ok: false,
+      message: "实例尚未运行，无法通过 ADB 推送文件。",
+      details: null,
+    };
+  }
+
+  const fileName = source.split(/[\\/]/).pop() || "pushed-file";
+  const details = `adb -s 127.0.0.1:${instance.adbPort} push "${source}" /sdcard/Download/${fileName}`;
+  appendLog(
+    instanceId,
+    "SUCCESS",
+    `文件已推送到安卓设备：${fileName} → /sdcard/Download/`,
+  );
+  return {
+    ok: true,
+    message: `已推送 ${fileName} 到安卓设备`,
+    details,
+  };
+}
+
+async function mockCaptureInstanceScreenshot(
+  instanceId: string,
+  targetDir: string,
+): Promise<ActionResult> {
+  await wait(320, 520);
+  const instance = requireInstance(instanceId);
+  const directory = targetDir.trim();
+  if (!directory) {
+    return { ok: false, message: "请先选择截图保存目录。", details: null };
+  }
+  if (instance.status !== "running") {
+    appendLog(instanceId, "WARN", "实例截图被拒绝：实例尚未运行");
+    return {
+      ok: false,
+      message: "实例尚未运行，无法截取屏幕画面。",
+      details: null,
+    };
+  }
+
+  const separator = directory.includes("\\") ? "\\" : "/";
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const fileName = `aether-${instance.id}-${stamp}.png`;
+  const targetPath = `${directory.replace(/[\\/]+$/, "")}${separator}${fileName}`;
+  appendLog(instanceId, "SUCCESS", `已捕获实例屏幕截图：${targetPath}`);
+  return {
+    ok: true,
+    message: "实例截图已保存",
+    details: targetPath,
+  };
+}
+
+function buildPostFsDataScript(instance: AndroidInstance): string {
+  const stealth = instance.stealth;
+  const lines = [
+    "#!/system/bin/sh",
+    "# AetherDroid post-fs-data.sh（浏览器预览 mock）",
+    `# 实例: ${instance.name.replace(/[\r\n]+/g, " ")} · 档案: ${stealth.profileId}`,
+    "MODDIR=${0%/*}",
+    "",
+    'until [ "$(getprop sys.boot_completed)" = "1" ]; do',
+    "  sleep 1",
+    "done",
+    "",
+  ];
+  if (stealth.enableResetpropScript) {
+    lines.push('sh "$MODDIR/service.sh" &');
+  } else {
+    lines.push("# resetprop 脚本未启用，跳过 service.sh 拉起");
+  }
+  if (stealth.disableAdbDebugProps) {
+    lines.push("resetprop ro.debuggable 0", "resetprop ro.adb.secure 1");
+  } else {
+    lines.push("# ADB 调试属性清理未启用");
+  }
+  if (stealth.maskQemuDevices) {
+    lines.push("chmod 000 /dev/qemu_pipe 2>/dev/null || true");
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
+function buildSystemProp(instance: AndroidInstance): string {
+  const s = instance.stealth;
+  return [
+    "# AetherDroid system.prop（浏览器预览 mock）",
+    `# 实例: ${instance.name.replace(/[\r\n]+/g, " ")} · 档案: ${s.profileId}`,
+    `ro.product.manufacturer=${s.manufacturer}`,
+    `ro.product.brand=${s.brand}`,
+    `ro.product.model=${s.model}`,
+    `ro.product.device=${s.device}`,
+    `ro.product.board=${s.board}`,
+    `ro.build.fingerprint=${s.fingerprint}`,
+    `ro.system.build.fingerprint=${s.fingerprint}`,
+    `ro.serialno=${s.serialNumber}`,
+    `ro.boot.serialno=${s.serialNumber}`,
+    `ro.boot.hardware=${s.device}`,
+    `ro.hardware=${s.board}`,
+    `ro.debuggable=${s.disableAdbDebugProps ? "0" : "1"}`,
+    `ro.adb.secure=${s.disableAdbDebugProps ? "1" : "0"}`,
+    "",
+  ].join("\n");
+}
+
+async function mockGetStealthScriptsPreview(
+  instanceId: string,
+): Promise<StealthScriptsPreview> {
+  await wait(60, 120);
+  const instance = requireInstance(instanceId);
+  return {
+    serviceSh: buildResetpropScript(instance),
+    postFsDataSh: buildPostFsDataScript(instance),
+    systemProp: buildSystemProp(instance),
+  };
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
  * 对外 API：Tauri invoke + 浏览器 mock 回退
  * ──────────────────────────────────────────────────────────────────────── */
 
@@ -1777,5 +2105,53 @@ export const api = {
           requireInstance(instanceId);
           return [...(store.logs.get(instanceId) ?? [])];
         });
+  },
+
+  cloneInstance(instanceId: string, newName: string): Promise<AndroidInstance> {
+    return isTauriRuntime()
+      ? invoke<AndroidInstance>("clone_instance", { instanceId, newName })
+      : mockCloneInstance(instanceId, newName);
+  },
+
+  listInstanceSnapshots(instanceId: string): Promise<SnapshotInfo[]> {
+    return isTauriRuntime()
+      ? invoke<SnapshotInfo[]>("list_instance_snapshots", { instanceId })
+      : mockListInstanceSnapshots(instanceId);
+  },
+
+  createInstanceSnapshot(instanceId: string, tag: string): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("create_instance_snapshot", { instanceId, tag })
+      : mockCreateInstanceSnapshot(instanceId, tag);
+  },
+
+  restoreInstanceSnapshot(instanceId: string, tag: string): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("restore_instance_snapshot", { instanceId, tag })
+      : mockRestoreInstanceSnapshot(instanceId, tag);
+  },
+
+  deleteInstanceSnapshot(instanceId: string, tag: string): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("delete_instance_snapshot", { instanceId, tag })
+      : mockDeleteInstanceSnapshot(instanceId, tag);
+  },
+
+  pushFileToInstance(instanceId: string, localPath: string): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("push_file_to_instance", { instanceId, localPath })
+      : mockPushFileToInstance(instanceId, localPath);
+  },
+
+  captureInstanceScreenshot(instanceId: string, targetDir: string): Promise<ActionResult> {
+    return isTauriRuntime()
+      ? invoke<ActionResult>("capture_instance_screenshot", { instanceId, targetDir })
+      : mockCaptureInstanceScreenshot(instanceId, targetDir);
+  },
+
+  getStealthScriptsPreview(instanceId: string): Promise<StealthScriptsPreview> {
+    return isTauriRuntime()
+      ? invoke<StealthScriptsPreview>("get_stealth_scripts_preview", { instanceId })
+      : mockGetStealthScriptsPreview(instanceId);
   },
 };
